@@ -366,13 +366,65 @@
       z-index: 10001; 
       box-shadow: 0 4px 10px rgba(0,0,0,0.3);
     }
+    .modal-img-viewport {
+      width: 100%;
+      max-width: 96vw;
+      height: 62vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      overflow: hidden;
+      position: relative;
+      border-radius: 12px;
+      border: 2px solid rgba(255,255,255,0.85);
+      background: #0f172a;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
     .modal-img { 
-      max-width: 96%; 
-      max-height: 65vh; 
+      max-width: 100%; 
+      max-height: 100%; 
       object-fit: contain; 
-      border-radius: 10px; 
-      border: 2px solid #ffffff; 
-      background: #0f172a; 
+      transform-origin: center center;
+      transition: transform 0.08s ease-out;
+      cursor: grab;
+      will-change: transform;
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+    .modal-img.dragging {
+      transition: none;
+      cursor: grabbing;
+    }
+    .zoom-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 10px;
+      background: rgba(30, 41, 59, 0.9);
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.2);
+    }
+    .zoom-btn {
+      background: #334155;
+      color: #ffffff;
+      border: 1px solid rgba(255,255,255,0.25);
+      border-radius: 8px;
+      padding: 5px 11px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .zoom-btn:active { background: #475569; transform: scale(0.95); }
+    .zoom-level-badge {
+      color: #e2e8f0;
+      font-size: 12.5px;
+      font-weight: 700;
+      min-width: 44px;
+      text-align: center;
     }
     .modal-actions { display: flex; gap: 12px; width: 100%; max-width: 400px; margin-top: 16px; }
     .modal-actions .btn { padding: 12px; font-size: 15px; }
@@ -472,7 +524,16 @@
   <div id="photo-modal" class="modal-overlay" onclick="handleOverlayClick(event)">
     <button class="close-btn" onclick="closeModal()">×</button>
     <div class="modal-header" id="modal-details"></div>
-    <img id="modal-image" class="modal-img" referrerpolicy="no-referrer" src="" alt="Full Preview">
+    <div id="modal-viewport" class="modal-img-viewport">
+      <img id="modal-image" class="modal-img" referrerpolicy="no-referrer" src="" alt="Full Preview">
+    </div>
+    <div class="zoom-toolbar">
+      <button class="zoom-btn" onclick="zoomModalBy(-0.5)">🔍−</button>
+      <span id="zoom-level-text" class="zoom-level-badge">100%</span>
+      <button class="zoom-btn" onclick="zoomModalBy(0.5)">🔍+</button>
+      <button class="zoom-btn" onclick="resetModalZoom()">1x Reset</button>
+      <button class="zoom-btn" onclick="rotateModalImg()">↻ Rotate</button>
+    </div>
     <div class="modal-actions">
       <button class="btn btn-approve" onclick="approveByUid(currentModalUid, true)">✅ Approve</button>
       <button class="btn btn-reject" onclick="openRejectByUid(currentModalUid, true)">❌ Reject & Alert</button>
@@ -548,7 +609,11 @@
       input.focus();
     }
 
+    var isSyncingBg = false;
+    var localActionInFlight = 0;
+
     window.onload = function() {
+      initModalZoomGestures();
       loadSingleSheet(currentSheet, true, function() {
         google.script.run.withSuccessHandler(function(meta) {
           if (meta && meta.staffList) {
@@ -557,10 +622,58 @@
           }
         }).getInitialMeta();
       });
+
+      // Cross-device real-time sync: refresh every 12 seconds when tab is visible
+      setInterval(function() {
+        if (!document.hidden && !isSyncingBg && localActionInFlight === 0) {
+          silentBackgroundSync(currentSheet);
+        }
+      }, 12000);
+
+      document.addEventListener('visibilitychange', function() {
+        if (!document.hidden && localActionInFlight === 0) {
+          silentBackgroundSync(currentSheet);
+        }
+      });
+
+      window.addEventListener('focus', function() {
+        if (localActionInFlight === 0) {
+          silentBackgroundSync(currentSheet);
+        }
+      });
     };
 
     function syncCurrentTab() {
       loadSingleSheet(currentSheet, true);
+    }
+
+    function silentBackgroundSync(sheetName) {
+      if (isSyncingBg) return;
+      isSyncingBg = true;
+      google.script.run
+        .withSuccessHandler(function(tasks) {
+          isSyncingBg = false;
+          if (localActionInFlight > 0) return;
+          var newTasks = tasks || [];
+          var oldTasks = cachedData[sheetName] || [];
+          var oldUids = oldTasks.map(function(t) { return t.uid; }).join(',');
+          var newUids = newTasks.map(function(t) { return t.uid || (sheetName.replace(/\s+/g, "_") + "_" + t.rowId); }).join(',');
+
+          cachedData[sheetName] = newTasks;
+          for (var j = 0; j < newTasks.length; j++) {
+            var t = newTasks[j];
+            if (!t.uid) t.uid = sheetName.replace(/\s+/g, "_") + "_" + t.rowId;
+            taskMap[t.uid] = t;
+          }
+          updateBadgeForSheet(sheetName);
+          if (sheetName === currentSheet && oldUids !== newUids) {
+            renderCurrentTab();
+          }
+        })
+        .withFailureHandler(function() {
+          isSyncingBg = false;
+        })
+        .getPendingQC(sheetName);
     }
 
     function loadSingleSheet(sheetName, isCurrent, callback) {
@@ -625,6 +738,7 @@
 
       if (cachedData[sheetName]) {
         renderCurrentTab();
+        silentBackgroundSync(sheetName);
       } else {
         loadSingleSheet(sheetName, true);
       }
@@ -752,11 +866,159 @@
       }
     }
 
+    var modalZoom = 1;
+    var modalRotate = 0;
+    var modalPanX = 0;
+    var modalPanY = 0;
+    var zoomGesturesReady = false;
+
+    function applyModalTransform(isDragging) {
+      var img = document.getElementById('modal-image');
+      if (!img) return;
+      if (isDragging) img.classList.add('dragging');
+      else img.classList.remove('dragging');
+
+      img.style.transform = 'translate(' + modalPanX + 'px, ' + modalPanY + 'px) scale(' + modalZoom + ') rotate(' + modalRotate + 'deg)';
+      img.style.cursor = modalZoom > 1 ? (isDragging ? 'grabbing' : 'grab') : 'zoom-in';
+      var badge = document.getElementById('zoom-level-text');
+      if (badge) badge.innerText = Math.round(modalZoom * 100) + '%';
+    }
+
+    function zoomModalBy(delta) {
+      modalZoom = Math.min(5, Math.max(1, modalZoom + delta));
+      if (modalZoom <= 1) { modalPanX = 0; modalPanY = 0; }
+      applyModalTransform(false);
+    }
+
+    function resetModalZoom() {
+      modalZoom = 1;
+      modalPanX = 0;
+      modalPanY = 0;
+      modalRotate = 0;
+      applyModalTransform(false);
+    }
+
+    function rotateModalImg() {
+      modalRotate = (modalRotate + 90) % 360;
+      applyModalTransform(false);
+    }
+
+    function initModalZoomGestures() {
+      if (zoomGesturesReady) return;
+      zoomGesturesReady = true;
+      var viewport = document.getElementById('modal-viewport');
+      if (!viewport) return;
+
+      var isDragging = false;
+      var startX = 0, startY = 0;
+      var startPanX = 0, startPanY = 0;
+      var initialPinchDist = 0;
+      var initialPinchZoom = 1;
+      var lastTapTime = 0;
+
+      viewport.addEventListener('wheel', function(e) {
+        e.preventDefault();
+        var delta = e.deltaY < 0 ? 0.35 : -0.35;
+        zoomModalBy(delta);
+      }, { passive: false });
+
+      viewport.addEventListener('dblclick', function(e) {
+        e.preventDefault();
+        if (modalZoom > 1.2) {
+          modalZoom = 1; modalPanX = 0; modalPanY = 0;
+        } else {
+          modalZoom = 2.5;
+        }
+        applyModalTransform(false);
+      });
+
+      viewport.addEventListener('mousedown', function(e) {
+        if (modalZoom <= 1) return;
+        isDragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        startPanX = modalPanX;
+        startPanY = modalPanY;
+        applyModalTransform(true);
+      });
+
+      window.addEventListener('mousemove', function(e) {
+        if (!isDragging) return;
+        modalPanX = startPanX + (e.clientX - startX);
+        modalPanY = startPanY + (e.clientY - startY);
+        applyModalTransform(true);
+      });
+
+      window.addEventListener('mouseup', function() {
+        if (!isDragging) return;
+        isDragging = false;
+        applyModalTransform(false);
+      });
+
+      viewport.addEventListener('touchstart', function(e) {
+        if (e.touches.length === 2) {
+          isDragging = false;
+          var dx = e.touches[0].clientX - e.touches[1].clientX;
+          var dy = e.touches[0].clientY - e.touches[1].clientY;
+          initialPinchDist = Math.hypot(dx, dy);
+          initialPinchZoom = modalZoom;
+        } else if (e.touches.length === 1) {
+          var now = Date.now();
+          if (now - lastTapTime < 280) {
+            e.preventDefault();
+            if (modalZoom > 1.2) {
+              modalZoom = 1; modalPanX = 0; modalPanY = 0;
+            } else {
+              modalZoom = 2.5;
+            }
+            applyModalTransform(false);
+            lastTapTime = 0;
+            return;
+          }
+          lastTapTime = now;
+
+          if (modalZoom > 1) {
+            isDragging = true;
+            startX = e.touches[0].clientX;
+            startY = e.touches[0].clientY;
+            startPanX = modalPanX;
+            startPanY = modalPanY;
+          }
+        }
+      }, { passive: false });
+
+      viewport.addEventListener('touchmove', function(e) {
+        if (e.touches.length === 2 && initialPinchDist > 0) {
+          e.preventDefault();
+          var dx = e.touches[0].clientX - e.touches[1].clientX;
+          var dy = e.touches[0].clientY - e.touches[1].clientY;
+          var dist = Math.hypot(dx, dy);
+          modalZoom = Math.min(5, Math.max(1, initialPinchZoom * (dist / initialPinchDist)));
+          if (modalZoom <= 1) { modalPanX = 0; modalPanY = 0; }
+          applyModalTransform(true);
+        } else if (e.touches.length === 1 && isDragging && modalZoom > 1) {
+          e.preventDefault();
+          modalPanX = startPanX + (e.touches[0].clientX - startX);
+          modalPanY = startPanY + (e.touches[0].clientY - startY);
+          applyModalTransform(true);
+        }
+      }, { passive: false });
+
+      viewport.addEventListener('touchend', function(e) {
+        if (e.touches.length < 2) initialPinchDist = 0;
+        if (e.touches.length === 0) {
+          isDragging = false;
+          applyModalTransform(false);
+        }
+      });
+    }
+
     function openModalPhoto(uid, photoUrl, title) {
       var task = taskMap[uid];
       if (!task) return;
 
       currentModalUid = uid;
+      resetModalZoom();
       var modalImg = document.getElementById('modal-image');
       modalImg.src = photoUrl || task.photoUrl || '';
       
@@ -774,6 +1036,7 @@
     function closeModal() {
       document.getElementById('photo-modal').style.display = 'none';
       document.getElementById('modal-image').src = "";
+      resetModalZoom();
     }
 
     function approveByUid(uid, fromModal) {
@@ -794,8 +1057,26 @@
       }
       if (fromModal) closeModal();
 
-      google.script.run.submitQC(sName, task.rowId, "Approved", "OK");
-      showToast("✅ Approved successfully!");
+      localActionInFlight++;
+      google.script.run
+        .withSuccessHandler(function(res) {
+          localActionInFlight = Math.max(0, localActionInFlight - 1);
+          if (res && res.alreadyDone) {
+            showToast("ℹ️ Ye item pehle hi " + res.status + " ho chuka hai!");
+          } else {
+            showToast("✅ Approved successfully!");
+          }
+          if ((cachedData[currentSheet] || []).length === 0) {
+            renderCurrentTab();
+          }
+        })
+        .withFailureHandler(function(err) {
+          localActionInFlight = Math.max(0, localActionInFlight - 1);
+          if (cardElem) cardElem.style.display = 'block';
+          showToast("❌ Error: " + (err && err.message ? err.message : "Save fail hua"));
+          silentBackgroundSync(sName);
+        })
+        .submitQC(sName, task.rowId, "Approved", "OK");
     }
 
     function openRejectByUid(uid, fromModal) {
@@ -865,7 +1146,18 @@
       if (pendingFromModal) closeModal();
 
       // Submit to Google Sheets (and auto-logs to QC_Rejections)
-      google.script.run.submitQC(sName, task.rowId, "Rejected", task.remark);
+      localActionInFlight++;
+      google.script.run
+        .withSuccessHandler(function() {
+          localActionInFlight = Math.max(0, localActionInFlight - 1);
+          if ((cachedData[currentSheet] || []).length === 0) renderCurrentTab();
+        })
+        .withFailureHandler(function(err) {
+          localActionInFlight = Math.max(0, localActionInFlight - 1);
+          showToast("❌ Reject save error: " + (err && err.message ? err.message : "Failed"));
+          silentBackgroundSync(sName);
+        })
+        .submitQC(sName, task.rowId, "Rejected", task.remark);
       
       // Multi-channel staff notification (WhatsApp & Clipboard Toast)
       triggerWhatsApp(selectedPhone, selectedName, task, reason);
@@ -883,7 +1175,7 @@
         qtyText = "\n📊 *Invoice Qty:* " + task.invoiceQty + " Pcs | *Received Qty:* " + task.actualQty + " Pcs\n⚠️ *Shortage:* " + (task.shortageQty || 0) + " Pcs";
       }
 
-      var msg = "⚠️ *QC REJECT ALERT - Yash Marketing*\n\n" +
+      var msg = "��️ *QC REJECT ALERT - Yash Marketing*\n\n" +
                 "Namaste *" + (staffName || "Team") + "*,\n" +
                 "Aapka *" + (currentSheet) + "* QC mein *REJECT* ho gaya hai.\n\n" +
                 "📋 *Item / Detail:* " + task.empName + "\n" +
@@ -910,3 +1202,4 @@
 
 </body>
 </html>
+
