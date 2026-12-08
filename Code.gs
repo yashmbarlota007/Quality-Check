@@ -2,7 +2,7 @@ var ATTENDANCE_SS_ID = "1ZpvENHxTp_4_QEfc0IUzU5RJL-ZiwxmfxZNM178U7AA";
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.health) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 45, timestamp: new Date().toISOString() }))
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 46, timestamp: new Date().toISOString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -546,16 +546,44 @@ function getSheetItemsByStatus(ss, sheetName, targetMode, maxItems, dir) {
 function submitQC(sheetName, rowId, status, remark) {
   var config = QC_SETTINGS[sheetName];
   if (!config) throw new Error("Invalid sheet: " + sheetName);
-  var targetSS = (config && config.spreadsheetId) ? SpreadsheetApp.openById(config.spreadsheetId) : SpreadsheetApp.getActiveSpreadsheet();
-  var sheet = targetSS.getSheetByName(config.sheetName || sheetName) || 
-              targetSS.getSheetByName((config.sheetName || sheetName).replace(/_/g, " ")) || 
-              targetSS.getSheetByName((config.sheetName || sheetName).replace(/\s+/g, "_"));
-  
-  if (sheet) {
+
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+  } catch (lockErr) {
+    throw new Error("Server busy hai, kripya 2 second baad dobara try karein.");
+  }
+
+  try {
+    var targetSS = (config && config.spreadsheetId) ? SpreadsheetApp.openById(config.spreadsheetId) : SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = targetSS.getSheetByName(config.sheetName || sheetName) || 
+                targetSS.getSheetByName((config.sheetName || sheetName).replace(/_/g, " ")) || 
+                targetSS.getSheetByName((config.sheetName || sheetName).replace(/\s+/g, "_"));
+    
+    if (!sheet) {
+      throw new Error("Sheet nahi mili: " + sheetName);
+    }
+
+    // Check if already processed by another staff member
+    var existingStatus = String(sheet.getRange(rowId, config.colStatus).getValue() || "").trim();
+    var existingLower = existingStatus.toLowerCase();
+    var targetLower = String(status || "").trim().toLowerCase();
+
+    if (existingLower === "approved" && targetLower === "approved") {
+      return { ok: true, alreadyDone: true, status: existingStatus };
+    }
+    if (existingLower === "rejected" && targetLower === "rejected") {
+      return { ok: true, alreadyDone: true, status: existingStatus };
+    }
+    if ((existingLower === "approved" || existingLower === "rejected") && existingLower !== targetLower && targetLower === "approved") {
+      // Allow Re-Approve from Rejected_List, but if already Approved by someone else, don't overwrite
+    }
+
     var qcTimestamp = Utilities.formatDate(new Date(), "Asia/Kolkata", "dd-MMM-yyyy hh:mm:ss a");
     sheet.getRange(rowId, config.colStatus, 1, 3).setValues([[String(status), String(remark), qcTimestamp]]);
+    SpreadsheetApp.flush();
     
-    if (String(status).toLowerCase() === "rejected") {
+    if (targetLower === "rejected") {
       try {
         var masterSS = SpreadsheetApp.getActiveSpreadsheet();
         var rejSheet = masterSS.getSheetByName("QC_Rejections");
@@ -569,10 +597,11 @@ function submitQC(sheetName, rowId, status, remark) {
         var taskVal = String(rowData[config.colTask - 1] || "N/A");
         var dateVal = Utilities.formatDate(new Date(), "Asia/Kolkata", "dd-MMM-yyyy");
         rejSheet.appendRow([qcTimestamp, dateVal, sheetName, rowId, staffVal, taskVal, String(remark), "REJECTED"]);
+        SpreadsheetApp.flush();
       } catch (logErr) {}
     }
-    return "Success";
-  } else {
-    throw new Error("Sheet nahi mili: " + sheetName);
+    return { ok: true, alreadyDone: false, status: String(status) };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
   }
 }
