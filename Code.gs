@@ -3,7 +3,7 @@ var DEALER_API_URL = "https://script.google.com/macros/s/AKfycbw_HtJl9dqW4J4OnjM
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.health) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 47, timestamp: new Date().toISOString() }))
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 48, timestamp: new Date().toISOString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -612,6 +612,141 @@ function normalizeProductName_(str) {
   return String(str || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
+function compactProductName_(str) {
+  return String(str || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function extractSkuCodes_(str) {
+  var matches = String(str || "").match(/\d{4,5}/g);
+  return matches ? matches : [];
+}
+
+function levenshteinDist_(a, b) {
+  if (a === b) return 0;
+  var al = a.length, bl = b.length;
+  if (al === 0) return bl;
+  if (bl === 0) return al;
+  if (Math.abs(al - bl) > 2) return 99;
+  var prev = [];
+  for (var j = 0; j <= bl; j++) prev[j] = j;
+  for (var i = 1; i <= al; i++) {
+    var curr = [i];
+    for (var j2 = 1; j2 <= bl; j2++) {
+      var cost = a.charAt(i - 1) === b.charAt(j2 - 1) ? 0 : 1;
+      curr[j2] = Math.min(curr[j2 - 1] + 1, prev[j2] + 1, prev[j2 - 1] + cost);
+    }
+    prev = curr;
+  }
+  return prev[bl];
+}
+
+function diceSimilarity_(s1, s2) {
+  if (!s1 || !s2) return 0;
+  if (s1 === s2) return 1;
+  if (s1.length < 2 || s2.length < 2) return 0;
+  var bigrams1 = {};
+  for (var i = 0; i < s1.length - 1; i++) {
+    var bg = s1.substring(i, i + 2);
+    bigrams1[bg] = (bigrams1[bg] || 0) + 1;
+  }
+  var hits = 0;
+  for (var j = 0; j < s2.length - 1; j++) {
+    var bg2 = s2.substring(j, j + 2);
+    if (bigrams1[bg2] && bigrams1[bg2] > 0) {
+      hits++;
+      bigrams1[bg2]--;
+    }
+  }
+  return (2 * hits) / ((s1.length - 1) + (s2.length - 1));
+}
+
+function tokenFuzzyMatch_(tok, candTokens, candCompact) {
+  if (candCompact.indexOf(tok) !== -1 && tok.length >= 3) return true;
+  for (var i = 0; i < candTokens.length; i++) {
+    var ct = candTokens[i];
+    if (ct === tok) return true;
+    if (tok.length >= 4 && ct.length >= 4 && (ct.indexOf(tok) === 0 || tok.indexOf(ct) === 0)) return true;
+    if (tok.length >= 5 && ct.length >= 5 && levenshteinDist_(tok, ct) <= 2) return true;
+  }
+  return false;
+}
+
+function findBestDealerMatch_(stModel, stBrand, dealerExactMap, dealerList) {
+  var stNorm = normalizeProductName_(stModel);
+  var stCompact = compactProductName_(stModel);
+  if (dealerExactMap[stNorm]) return dealerExactMap[stNorm];
+
+  var stBrandNorm = normalizeProductName_(stBrand);
+  var stSkus = extractSkuCodes_(stModel);
+  var rawTokens = stNorm.split(" ").filter(function(x) { return x.length > 1; });
+
+  // Filter out brand name and generic filler words for core model matching
+  var coreTokens = [];
+  for (var t = 0; t < rawTokens.length; t++) {
+    var tk = rawTokens[t];
+    if (tk === stBrandNorm || tk === "por" || tk === "with" || tk === "and" || tk === "for") continue;
+    coreTokens.push(tk);
+  }
+  if (coreTokens.length === 0) coreTokens = rawTokens;
+
+  // Guard: very short single-token names (< 4 chars and no SKU) shouldn't fuzzy match random items
+  if (stCompact.length < 4 && stSkus.length === 0) return null;
+
+  var bestCand = null;
+  var bestScore = 0;
+
+  for (var i = 0; i < dealerList.length; i++) {
+    var cand = dealerList[i];
+
+    // Brand compatibility check when both brands are known
+    if (stBrandNorm && cand.brandNorm) {
+      var brandMatch = (cand.brandNorm.indexOf(stBrandNorm) !== -1 || stBrandNorm.indexOf(cand.brandNorm) !== -1);
+      if (!brandMatch) continue;
+    }
+
+    var score = 0;
+
+    // 1. SKU / 4-5 digit model number match (e.g. 3317, 3419, 2692)
+    var skuHit = false;
+    for (var s = 0; s < stSkus.length; s++) {
+      if (cand.compact.indexOf(stSkus[s]) !== -1) {
+        skuHit = true;
+        break;
+      }
+    }
+    if (skuHit) score += 0.45;
+
+    // 2. Fuzzy token overlap on core tokens
+    var hits = 0;
+    for (var k = 0; k < coreTokens.length; k++) {
+      if (tokenFuzzyMatch_(coreTokens[k], cand.tokens, cand.compact)) {
+        hits++;
+      }
+    }
+    var tokRatio = coreTokens.length > 0 ? (hits / coreTokens.length) : 0;
+    score += tokRatio * 0.55;
+
+    // 3. Compact string Dice similarity (handles merged/split words like "Cine Arc" <-> "Cinearc")
+    var dice = diceSimilarity_(stCompact, cand.compact);
+    score += dice * 0.35;
+
+    // 4. Direct compact containment bonus (e.g. "puresoundprox2" inside dealer compact string)
+    var coreCompact = compactProductName_(coreTokens.join(""));
+    if (coreCompact.length >= 8 && cand.compact.indexOf(coreCompact) !== -1) {
+      score += 0.40;
+    }
+
+    // Require meaningful evidence: either SKU + >=25% tokens, or >=60% token match, or high dice+token combo
+    var isValid = (skuHit && tokRatio >= 0.25) || (tokRatio >= 0.60 && hits >= 2) || (score >= 0.65 && hits >= 2);
+    if (isValid && score > bestScore) {
+      bestScore = score;
+      bestCand = cand;
+    }
+  }
+
+  return bestCand;
+}
+
 function getDealerCrossCheck() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var stockSheet = ss.getSheetByName("Stock Inward");
@@ -646,6 +781,7 @@ function getDealerCrossCheck() {
     var dName = String(dp["Product Name"] || dp["ProductName"] || "").trim();
     if (!dName) continue;
     var norm = normalizeProductName_(dName);
+    var compact = compactProductName_(dName);
     var dStock = parseFloat(String(dp["Stock"] || "").replace(/[^0-9.-]/g, "")) || 0;
     var dBrand = String(dp["Brand"] || "").trim();
     var alwaysLive = Boolean(dp["BackendAlwaysLive"]) || dBrand.toUpperCase().indexOf("HIKVISION") !== -1 || dBrand.toUpperCase().indexOf("VELOCITY") !== -1;
@@ -654,8 +790,10 @@ function getDealerCrossCheck() {
       itemCode: String(dp["ItemCode"] || "").trim(),
       name: dName,
       norm: norm,
+      compact: compact,
       tokens: norm.split(" ").filter(function(x) { return x.length > 1; }),
       brand: dBrand,
+      brandNorm: normalizeProductName_(dBrand),
       category: String(dp["Category"] || "").trim(),
       stock: dStock,
       mrp: String(dp["MRP"] || "").trim(),
@@ -756,26 +894,7 @@ function getDealerCrossCheck() {
     var key = stockOrder[s];
     var st = stockAgg[key];
 
-    var matched = dealerExactMap[key] || null;
-    if (!matched) {
-      // Fuzzy token fallback (at least 80% token match & min 2 tokens)
-      var stTokens = key.split(" ").filter(function(x) { return x.length > 1; });
-      if (stTokens.length >= 2) {
-        var bestScore = 0;
-        for (var dl = 0; dl < dealerList.length; dl++) {
-          var cand = dealerList[dl];
-          var hit = 0;
-          for (var tk = 0; tk < stTokens.length; tk++) {
-            if (cand.norm.indexOf(stTokens[tk]) !== -1) hit++;
-          }
-          var ratio = hit / stTokens.length;
-          if (ratio >= 0.8 && ratio > bestScore) {
-            bestScore = ratio;
-            matched = cand;
-          }
-        }
-      }
-    }
+    var matched = findBestDealerMatch_(st.modelName, st.brand, dealerExactMap, dealerList);
 
     var checkStatus = "MISSING_IN_APP";
     var statusLabel = "❌ Dealer App me nahi hai";
@@ -816,7 +935,6 @@ function getDealerCrossCheck() {
     });
   }
 
-  // Sort: MISSING_IN_APP first, then ZERO_STOCK_IN_APP, then LIVE_IN_APP
   var rank = { "MISSING_IN_APP": 1, "ZERO_STOCK_IN_APP": 2, "LIVE_IN_APP": 3 };
   items.sort(function(a, b) {
     if (rank[a.checkStatus] !== rank[b.checkStatus]) return rank[a.checkStatus] - rank[b.checkStatus];
