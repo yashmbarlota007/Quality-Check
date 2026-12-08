@@ -332,6 +332,67 @@
     #loading { text-align: center; font-size: 16px; color: #475569; margin-top: 30px; font-weight: 700; }
     .error-msg { color: var(--danger-dark); font-weight: bold; }
 
+    /* DEALER CROSS CHECK */
+    .dealer-summary-bar {
+      max-width: 950px;
+      margin: 0 auto 14px auto;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    @media (max-width: 600px) {
+      .dealer-summary-bar { grid-template-columns: repeat(2, 1fr); }
+    }
+    .dealer-stat-card {
+      background: #ffffff;
+      border-radius: 12px;
+      padding: 10px 8px;
+      text-align: center;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.06);
+      border: 1px solid #e2e8f0;
+    }
+    .dealer-stat-num { font-size: 20px; font-weight: 800; display: block; }
+    .dealer-stat-lbl { font-size: 11px; font-weight: 700; color: #64748b; }
+    .dealer-controls-bar {
+      max-width: 950px;
+      margin: 0 auto 14px auto;
+      background: #ffffff;
+      padding: 12px;
+      border-radius: 14px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.06);
+    }
+    .dealer-search-input {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      font-size: 13.5px;
+      margin-bottom: 10px;
+    }
+    .dealer-filter-chips { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
+    .dealer-chip {
+      padding: 6px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #334155;
+      cursor: pointer;
+    }
+    .dealer-chip.active { background: #2563eb; color: #ffffff; border-color: #1d4ed8; }
+    .dealer-status-pill {
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 700;
+      margin: 8px 0;
+      text-align: left;
+    }
+    .status-missing { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+    .status-zero { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+    .status-live { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+
     /* FULL SCREEN IMAGE MODAL */
     .modal-overlay { 
       display: none; 
@@ -512,6 +573,9 @@
       <button class="tab-btn reject-tab" onclick="selectTab('Rejected_List', this)">
         ❌ Rejected <span class="count-badge" id="badge-Rejected_List">-</span>
       </button>
+      <button class="tab-btn" onclick="selectTab('Dealer_CrossCheck', this)">
+        🛒 Dealer App <span class="count-badge" id="badge-Dealer_CrossCheck">-</span>
+      </button>
     </div>
 
     <button class="btn-refresh" onclick="syncCurrentTab()">🔄 Sync Current Tab</button>
@@ -621,6 +685,7 @@
             populateStaffDropdown();
           }
         }).getInitialMeta();
+        loadDealerCrossCheck(false);
       });
 
       // Cross-device real-time sync: refresh every 12 seconds when tab is visible
@@ -643,11 +708,63 @@
       });
     };
 
+    var dealerSummary = null;
+    var dealerFilterMode = 'ISSUES';
+    var dealerSearchText = '';
+
     function syncCurrentTab() {
-      loadSingleSheet(currentSheet, true);
+      if (currentSheet === 'Dealer_CrossCheck') {
+        loadDealerCrossCheck(true);
+      } else {
+        loadSingleSheet(currentSheet, true);
+      }
+    }
+
+    function setDealerFilter(mode) {
+      dealerFilterMode = mode;
+      renderCurrentTab();
+    }
+
+    function onDealerSearchInput(val) {
+      dealerSearchText = String(val || '').trim().toLowerCase();
+      renderDealerCardsOnly();
+    }
+
+    function loadDealerCrossCheck(isCurrent) {
+      if (isCurrent) {
+        document.getElementById('loading').style.display = 'block';
+        document.getElementById('loading').innerHTML = "🛒 Dealer App & Stock Cross-Check ho raha hai...";
+        document.getElementById('qc-container').innerHTML = "";
+      }
+      google.script.run
+        .withSuccessHandler(function(res) {
+          if (!res || !res.ok) {
+            if (isCurrent) showError(res ? res.error : "Cross-check failed");
+            return;
+          }
+          dealerSummary = res.summary || {};
+          var items = res.items || [];
+          cachedData['Dealer_CrossCheck'] = items;
+          for (var j = 0; j < items.length; j++) {
+            taskMap[items[j].uid] = items[j];
+          }
+          var badge = document.getElementById('badge-Dealer_CrossCheck');
+          if (badge) badge.innerText = dealerSummary.issueCount || 0;
+          if (currentSheet === 'Dealer_CrossCheck') {
+            renderCurrentTab();
+          }
+        })
+        .withFailureHandler(function(err) {
+          if (isCurrent) showError(err);
+        })
+        .getDealerCrossCheck();
     }
 
     function silentBackgroundSync(sheetName) {
+      if (sheetName === 'Dealer_CrossCheck') {
+        loadDealerCrossCheck(false);
+        return;
+      }
       if (isSyncingBg) return;
       isSyncingBg = true;
       google.script.run
@@ -736,6 +853,15 @@
       }
       btnElement.classList.add('active');
 
+      if (sheetName === 'Dealer_CrossCheck') {
+        if (cachedData['Dealer_CrossCheck']) {
+          renderCurrentTab();
+          loadDealerCrossCheck(false);
+        } else {
+          loadDealerCrossCheck(true);
+        }
+        return;
+      }
       if (cachedData[sheetName]) {
         renderCurrentTab();
         silentBackgroundSync(sheetName);
@@ -752,7 +878,107 @@
     /**
      * Renders card content based on tab type
      */
+    function renderDealerTab() {
+      document.getElementById('loading').style.display = 'none';
+      var container = document.getElementById('qc-container');
+      var sum = dealerSummary || { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, dealerTotalProducts: 0 };
+
+      var html = '<div style="width:100%; grid-column: 1 / -1;">' +
+        '<div class="dealer-summary-bar">' +
+          '<div class="dealer-stat-card"><span class="dealer-stat-num" style="color:#1e293b;">' + sum.totalStockItems + '</span><span class="dealer-stat-lbl">📦 Stock Items</span></div>' +
+          '<div class="dealer-stat-card" style="border-color:#fca5a5; background:#fef2f2;"><span class="dealer-stat-num" style="color:#dc2626;">' + sum.missingCount + '</span><span class="dealer-stat-lbl">❌ App me Nahi Hai</span></div>' +
+          '<div class="dealer-stat-card" style="border-color:#fcd34d; background:#fffbeb;"><span class="dealer-stat-num" style="color:#d97706;">' + sum.zeroStockCount + '</span><span class="dealer-stat-lbl">⚠️ App me Stock 0</span></div>' +
+          '<div class="dealer-stat-card" style="border-color:#86efac; background:#f0fdf4;"><span class="dealer-stat-num" style="color:#16a34a;">' + sum.liveCount + '</span><span class="dealer-stat-lbl">✅ App me Live</span></div>' +
+        '</div>' +
+        '<div class="dealer-controls-bar">' +
+          '<input type="text" class="dealer-search-input" id="dealer-search-box" placeholder="🔍 Model Name ya Brand search karein..." value="' + escapeHtml(dealerSearchText) + '" oninput="onDealerSearchInput(this.value)">' +
+          '<div class="dealer-filter-chips">' +
+            '<button class="dealer-chip ' + (dealerFilterMode === 'ISSUES' ? 'active' : '') + '" onclick="setDealerFilter(\'ISSUES\')">🚨 App me Nahi Dikh Rahe (' + sum.issueCount + ')</button>' +
+            '<button class="dealer-chip ' + (dealerFilterMode === 'MISSING_IN_APP' ? 'active' : '') + '" onclick="setDealerFilter(\'MISSING_IN_APP\')">❌ Missing (' + sum.missingCount + ')</button>' +
+            '<button class="dealer-chip ' + (dealerFilterMode === 'ZERO_STOCK_IN_APP' ? 'active' : '') + '" onclick="setDealerFilter(\'ZERO_STOCK_IN_APP\')">⚠️ Stock 0 (' + sum.zeroStockCount + ')</button>' +
+            '<button class="dealer-chip ' + (dealerFilterMode === 'LIVE_IN_APP' ? 'active' : '') + '" onclick="setDealerFilter(\'LIVE_IN_APP\')">✅ Live (' + sum.liveCount + ')</button>' +
+            '<button class="dealer-chip ' + (dealerFilterMode === 'ALL' ? 'active' : '') + '" onclick="setDealerFilter(\'ALL\')">All (' + sum.totalStockItems + ')</button>' +
+          '</div>' +
+        '</div>' +
+      '</div><div id="dealer-cards-grid" style="display:contents;"></div>';
+
+      container.innerHTML = html;
+      renderDealerCardsOnly();
+    }
+
+    function renderDealerCardsOnly() {
+      var grid = document.getElementById('dealer-cards-grid');
+      if (!grid) return;
+      var allItems = cachedData['Dealer_CrossCheck'] || [];
+      var filtered = allItems.filter(function(item) {
+        if (dealerFilterMode === 'ISSUES' && item.checkStatus === 'LIVE_IN_APP') return false;
+        if (dealerFilterMode !== 'ISSUES' && dealerFilterMode !== 'ALL' && item.checkStatus !== dealerFilterMode) return false;
+        if (dealerSearchText) {
+          var hay = (item.modelName + ' ' + item.brand + ' ' + item.category + ' ' + item.dealerItemCode).toLowerCase();
+          if (hay.indexOf(dealerSearchText) === -1) return false;
+        }
+        return true;
+      });
+
+      if (filtered.length === 0) {
+        grid.innerHTML = "<div style='grid-column:1/-1; text-align:center; padding:30px; color:#475569;'><h3>🎉 Sab Match Hai!</h3><p>Is filter mein koi mismatch product nahi mila.</p></div>";
+        return;
+      }
+
+      var cardsHtml = '';
+      for (var i = 0; i < filtered.length; i++) {
+        var item = filtered[i];
+        var uid = item.uid;
+        var pillClass = item.checkStatus === 'MISSING_IN_APP' ? 'status-missing' : (item.checkStatus === 'ZERO_STOCK_IN_APP' ? 'status-zero' : 'status-live');
+
+        cardsHtml += '<div class="card" id="card-' + uid + '">' +
+          '<div class="row-badge">Row #' + item.rowId + '</div>' +
+          '<div class="time-badge">🕒 ' + escapeHtml(item.latestDate) + '</div>' +
+          '<div class="staff-banner"><span>🏷️ ' + escapeHtml(item.brand || 'Brand') + '</span><span>📦 ' + escapeHtml(item.category || 'Product') + '</span></div>' +
+          '<div class="task-info-box">' +
+            '<p><strong>📱 Model:</strong> <span style="font-weight:700; color:#0f172a;">' + escapeHtml(item.modelName) + '</span></p>' +
+            '<p><strong>📥 Stock Inward Qty:</strong> <span style="color:#15803d; font-weight:800;">' + item.stockInwardQty + ' Pcs</span>' + (item.latestInvoice ? ' (Inv #' + escapeHtml(item.latestInvoice) + ')' : '') + '</p>' +
+            (item.dealerMatchedName ? '<p><strong>🛒 App Name:</strong> ' + escapeHtml(item.dealerMatchedName) + (item.dealerItemCode ? ' [' + escapeHtml(item.dealerItemCode) + ']' : '') + '</p>' : '') +
+            (item.dealerPrice || item.dealerMRP ? '<p><strong>💰 Rate:</strong> DP ₹' + escapeHtml(item.dealerPrice || '-') + ' | MRP ₹' + escapeHtml(item.dealerMRP || '-') + '</p>' : '') +
+          '</div>' +
+          '<div class="dealer-status-pill ' + pillClass + '">' + escapeHtml(item.statusLabel) + (item.checkStatus === 'ZERO_STOCK_IN_APP' ? ' (App Stock: ' + item.dealerStock + ')' : '') + '</div>' +
+          '<div class="img-box img-single-box" onclick="openModalPhoto(\'' + uid + '\', \'' + escapeHtml(item.photoUrl) + '\', \'Dealer App Cross-Check\')">' +
+            (item.photoUrl ? '<img src="' + item.photoUrl + '" referrerpolicy="no-referrer" alt="Product">' : '<span style="color:#94a3b8; font-size:13px;">No Photo</span>') +
+          '</div>' +
+          '<span class="tap-hint" onclick="openModalPhoto(\'' + uid + '\', \'' + escapeHtml(item.photoUrl) + '\', \'Dealer App Cross-Check\')">🔍 Photo zoom karne ke liye tap karein</span>' +
+          (item.checkStatus !== 'LIVE_IN_APP' ?
+            '<div class="btn-container"><button class="btn btn-whatsapp" onclick="sendDealerAlertByUid(\'' + uid + '\')">📱 Alert Team (App Update Karein)</button></div>' : ''
+          ) +
+        '</div>';
+      }
+      grid.innerHTML = cardsHtml;
+    }
+
+    function sendDealerAlertByUid(uid) {
+      var item = taskMap[uid];
+      if (!item) return;
+      var actionNote = item.checkStatus === 'MISSING_IN_APP'
+        ? "Ye product Dealer App me ADD nahi hai, kripya ise App me add karke live karein."
+        : "Ye product Dealer App me Stock 0 dikh raha hai (ItemCode: " + (item.dealerItemCode || "N/A") + "), kripya App me Stock update karein.";
+      var msg = "🛒 *DEALER APP STOCK ALERT - Yash Marketing*\n\n" +
+                "📦 *Product:* " + item.modelName + "\n" +
+                "🏷️ *Brand:* " + (item.brand || "-") + "\n" +
+                "📥 *Stock Inward Qty:* " + item.stockInwardQty + " Pcs\n" +
+                "⚠️ *Issue:* " + item.statusLabel + "\n\n" +
+                actionNote;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(msg).then(function() {
+          showToast("📋 Alert Copied & WhatsApp Opening!");
+        }).catch(function() {});
+      }
+      window.open("https://wa.me/?text=" + encodeURIComponent(msg), '_blank');
+    }
+
     function renderCurrentTab() {
+      if (currentSheet === 'Dealer_CrossCheck') {
+        renderDealerTab();
+        return;
+      }
       document.getElementById('loading').style.display = 'none';
       var container = document.getElementById('qc-container');
       var tasks = cachedData[currentSheet] || [];
@@ -780,7 +1006,7 @@
 
         // STOCK INWARD CARD LAYOUT (DUAL PHOTO & COMPARISON)
         if (isStockInward) {
-          innerHtml += '<div class="staff-banner"><span>📦 ' + escapeHtml(task.category || 'Stock') + '</span><span>🏷️ ' + escapeHtml(task.brand || '') + '</span></div>';
+          innerHtml += '<div class="staff-banner"><span>��� ' + escapeHtml(task.category || 'Stock') + '</span><span>🏷️ ' + escapeHtml(task.brand || '') + '</span></div>';
           
           innerHtml += '<div class="task-info-box">' +
                          '<p><strong>🏷️ Model:</strong> <span style="font-weight:700; color:#0f172a;">' + escapeHtml(task.modelName || task.empName) + '</span></p>' +
@@ -856,7 +1082,7 @@
                          (isRejectedTab ? '✅ Re-Approve' : '✅ Approve') +
                        '</button>' +
                        (isRejectedTab ? 
-                         '<button class="btn btn-whatsapp" onclick="sendWhatsAppByUid(\'' + uid + '\')">📱 WhatsApp Reminder</button>' : 
+                         '<button class="btn btn-whatsapp" onclick="sendWhatsAppByUid(\'' + uid + '\')">���� WhatsApp Reminder</button>' : 
                          '<button class="btn btn-reject" onclick="openRejectByUid(\'' + uid + '\', false)">❌ Reject</button>'
                        ) +
                      '</div>';
@@ -1030,6 +1256,10 @@
       }
 
       document.getElementById('modal-details').innerHTML = detailsHtml;
+      var modalActions = document.querySelector('.modal-actions');
+      if (modalActions) {
+        modalActions.style.display = (task.sheetName === 'Dealer_CrossCheck') ? 'none' : 'flex';
+      }
       document.getElementById('photo-modal').style.display = 'flex';
     }
 
@@ -1188,7 +1418,7 @@
       // Copy message to clipboard as instant fallback
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(msg).then(function() {
-          showToast("📋 Alert Message Copied & WhatsApp Opening!");
+          showToast("���� Alert Message Copied & WhatsApp Opening!");
         }).catch(function() {});
       } else {
         showToast("📱 WhatsApp Opening...");
