@@ -3,7 +3,7 @@ var DEALER_API_URL = "https://script.google.com/macros/s/AKfycbw_HtJl9dqW4J4OnjM
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.health) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 48, timestamp: new Date().toISOString() }))
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 49, timestamp: new Date().toISOString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -609,11 +609,22 @@ function submitQC(sheetName, rowId, status, remark) {
 
 
 function normalizeProductName_(str) {
-  return String(str || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  var s = String(str || "").toLowerCase();
+  // Merge number + unit (e.g. "25 w" -> "25w", "2.4 a" -> "2.4a", "64 gb" -> "64gb")
+  s = s.replace(/(\d+(?:\.\d+)?)\s*(w|gb|tb|mah|a)\b/g, "$1$2");
+  // Expand common staff abbreviations & typos
+  s = s.replace(/\bad\b/g, "airpods")
+       .replace(/\bairdopes\b/g, "airpods")
+       .replace(/\bhv\b/g, "hikvision")
+       .replace(/\bpot\b/g, "portronics")
+       .replace(/\bbolut\b/g, "boult")
+       .replace(/\bgobol?ut\b/g, "goboult")
+       .replace(/\bpb\b/g, "power bank");
+  return s.replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 function compactProductName_(str) {
-  return String(str || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  return normalizeProductName_(str).replace(/\s+/g, "");
 }
 
 function extractSkuCodes_(str) {
@@ -661,7 +672,7 @@ function diceSimilarity_(s1, s2) {
 }
 
 function tokenFuzzyMatch_(tok, candTokens, candCompact) {
-  if (candCompact.indexOf(tok) !== -1 && tok.length >= 3) return true;
+  if (tok.length >= 3 && candCompact.indexOf(tok) !== -1) return true;
   for (var i = 0; i < candTokens.length; i++) {
     var ct = candTokens[i];
     if (ct === tok) return true;
@@ -671,26 +682,28 @@ function tokenFuzzyMatch_(tok, candTokens, candCompact) {
   return false;
 }
 
-function findBestDealerMatch_(stModel, stBrand, dealerExactMap, dealerList) {
+function findBestDealerMatch_(stModel, stBrand, stCategory, dealerExactMap, dealerList) {
   var stNorm = normalizeProductName_(stModel);
   var stCompact = compactProductName_(stModel);
   if (dealerExactMap[stNorm]) return dealerExactMap[stNorm];
 
   var stBrandNorm = normalizeProductName_(stBrand);
+  var stCatNorm = normalizeProductName_(stCategory);
+  var stCatCompact = compactProductName_(stCategory);
   var stSkus = extractSkuCodes_(stModel);
   var rawTokens = stNorm.split(" ").filter(function(x) { return x.length > 1; });
 
-  // Filter out brand name and generic filler words for core model matching
+  var genericWords = { "por": 1, "with": 1, "and": 1, "for": 1, "tws": 1, "in": 1, "black": 1, "white": 1, "blue": 1, "grey": 1, "red": 1 };
   var coreTokens = [];
   for (var t = 0; t < rawTokens.length; t++) {
     var tk = rawTokens[t];
-    if (tk === stBrandNorm || tk === "por" || tk === "with" || tk === "and" || tk === "for") continue;
+    if (tk === stBrandNorm || genericWords[tk]) continue;
     coreTokens.push(tk);
   }
   if (coreTokens.length === 0) coreTokens = rawTokens;
 
-  // Guard: very short single-token names (< 4 chars and no SKU) shouldn't fuzzy match random items
-  if (stCompact.length < 4 && stSkus.length === 0) return null;
+  // Guard: tiny numeric/2-char strings without category context
+  if (stCompact.length < 3 && stSkus.length === 0) return null;
 
   var bestCand = null;
   var bestScore = 0;
@@ -698,15 +711,21 @@ function findBestDealerMatch_(stModel, stBrand, dealerExactMap, dealerList) {
   for (var i = 0; i < dealerList.length; i++) {
     var cand = dealerList[i];
 
-    // Brand compatibility check when both brands are known
+    // Check brand or category affinity (do NOT hard-exclude, because staff sometimes pick wrong brand!)
+    var brandMatch = false;
     if (stBrandNorm && cand.brandNorm) {
-      var brandMatch = (cand.brandNorm.indexOf(stBrandNorm) !== -1 || stBrandNorm.indexOf(cand.brandNorm) !== -1);
-      if (!brandMatch) continue;
+      brandMatch = (cand.brandNorm.indexOf(stBrandNorm) !== -1 || stBrandNorm.indexOf(cand.brandNorm) !== -1 ||
+                    cand.brandCompact.indexOf(compactProductName_(stBrand)) !== -1 || compactProductName_(stBrand).indexOf(cand.brandCompact) !== -1);
     }
+    var catBrandMatch = false;
+    if (stCatCompact && cand.brandCompact) {
+      catBrandMatch = (stCatCompact.indexOf(cand.brandCompact) !== -1 || cand.brandCompact.indexOf(stCatCompact) !== -1);
+    }
+    var hasBrandOrCatAffinity = brandMatch || catBrandMatch;
 
-    var score = 0;
+    var score = hasBrandOrCatAffinity ? 0.25 : 0;
 
-    // 1. SKU / 4-5 digit model number match (e.g. 3317, 3419, 2692)
+    // 1. SKU / 4-5 digit model number match (e.g. 3317, 3419, 1062)
     var skuHit = false;
     for (var s = 0; s < stSkus.length; s++) {
       if (cand.compact.indexOf(stSkus[s]) !== -1) {
@@ -726,18 +745,26 @@ function findBestDealerMatch_(stModel, stBrand, dealerExactMap, dealerList) {
     var tokRatio = coreTokens.length > 0 ? (hits / coreTokens.length) : 0;
     score += tokRatio * 0.55;
 
-    // 3. Compact string Dice similarity (handles merged/split words like "Cine Arc" <-> "Cinearc")
+    // 3. Compact string Dice similarity
     var dice = diceSimilarity_(stCompact, cand.compact);
-    score += dice * 0.35;
+    score += dice * 0.30;
 
-    // 4. Direct compact containment bonus (e.g. "puresoundprox2" inside dealer compact string)
+    // 4. Core compact containment bonus
     var coreCompact = compactProductName_(coreTokens.join(""));
-    if (coreCompact.length >= 8 && cand.compact.indexOf(coreCompact) !== -1) {
-      score += 0.40;
+    if (coreCompact.length >= 6 && cand.compact.indexOf(coreCompact) !== -1) {
+      score += 0.35;
     }
 
-    // Require meaningful evidence: either SKU + >=25% tokens, or >=60% token match, or high dice+token combo
-    var isValid = (skuHit && tokRatio >= 0.25) || (tokRatio >= 0.60 && hits >= 2) || (score >= 0.65 && hits >= 2);
+    // Single distinctive word + brand/category affinity (e.g., Model: "Dire", Cat: "Go bolut" -> "Goboult Watch Dire Black")
+    var singleDistinctiveMatch = (coreTokens.length === 1 && hits === 1 && coreTokens[0].length >= 4 && hasBrandOrCatAffinity);
+
+    var isValid =
+      singleDistinctiveMatch ||
+      (skuHit && hasBrandOrCatAffinity && hits >= 1) ||
+      (skuHit && tokRatio >= 0.25) ||
+      (tokRatio >= 0.60 && hits >= 2 && (hasBrandOrCatAffinity || tokRatio >= 0.75)) ||
+      (score >= 0.72 && hits >= 2);
+
     if (isValid && score > bestScore) {
       bestScore = score;
       bestCand = cand;
@@ -794,6 +821,7 @@ function getDealerCrossCheck() {
       tokens: norm.split(" ").filter(function(x) { return x.length > 1; }),
       brand: dBrand,
       brandNorm: normalizeProductName_(dBrand),
+      brandCompact: compactProductName_(dBrand),
       category: String(dp["Category"] || "").trim(),
       stock: dStock,
       mrp: String(dp["MRP"] || "").trim(),
@@ -894,7 +922,7 @@ function getDealerCrossCheck() {
     var key = stockOrder[s];
     var st = stockAgg[key];
 
-    var matched = findBestDealerMatch_(st.modelName, st.brand, dealerExactMap, dealerList);
+    var matched = findBestDealerMatch_(st.modelName, st.brand, st.category, dealerExactMap, dealerList);
 
     var checkStatus = "MISSING_IN_APP";
     var statusLabel = "❌ Dealer App me nahi hai";
