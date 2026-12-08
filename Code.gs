@@ -1,8 +1,9 @@
 var ATTENDANCE_SS_ID = "1ZpvENHxTp_4_QEfc0IUzU5RJL-ZiwxmfxZNM178U7AA";
+var DEALER_API_URL = "https://script.google.com/macros/s/AKfycbw_HtJl9dqW4J4OnjMZkDTM98nKmuvcwfnh7vnoBKWJGdlB2afWqKRi2nn19AgVkm1t8A/exec";
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.health) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 46, timestamp: new Date().toISOString() }))
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 47, timestamp: new Date().toISOString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -604,4 +605,234 @@ function submitQC(sheetName, rowId, status, remark) {
   } finally {
     try { lock.releaseLock(); } catch (e) {}
   }
+}
+
+
+function normalizeProductName_(str) {
+  return String(str || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function getDealerCrossCheck() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var stockSheet = ss.getSheetByName("Stock Inward");
+  if (!stockSheet) {
+    return { ok: false, error: "Stock Inward sheet nahi mili.", summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, dealerTotalProducts: 0 }, items: [] };
+  }
+
+  // 1. Fetch live products from Dealer App API
+  var dealerProducts = [];
+  try {
+    var resp = UrlFetchApp.fetch(DEALER_API_URL, {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify({ action: "getProducts" }),
+      muteHttpExceptions: true
+    });
+    if (resp.getResponseCode() === 200) {
+      var parsed = JSON.parse(resp.getContentText());
+      if (parsed && parsed.data && parsed.data.length) {
+        dealerProducts = parsed.data;
+      }
+    }
+  } catch (e) {
+    return { ok: false, error: "Dealer App API error: " + e.toString(), summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, dealerTotalProducts: 0 }, items: [] };
+  }
+
+  // Build Dealer lookup maps
+  var dealerExactMap = {};
+  var dealerList = [];
+  for (var d = 0; d < dealerProducts.length; d++) {
+    var dp = dealerProducts[d];
+    var dName = String(dp["Product Name"] || dp["ProductName"] || "").trim();
+    if (!dName) continue;
+    var norm = normalizeProductName_(dName);
+    var dStock = parseFloat(String(dp["Stock"] || "").replace(/[^0-9.-]/g, "")) || 0;
+    var dBrand = String(dp["Brand"] || "").trim();
+    var alwaysLive = Boolean(dp["BackendAlwaysLive"]) || dBrand.toUpperCase().indexOf("HIKVISION") !== -1 || dBrand.toUpperCase().indexOf("VELOCITY") !== -1;
+
+    var entry = {
+      itemCode: String(dp["ItemCode"] || "").trim(),
+      name: dName,
+      norm: norm,
+      tokens: norm.split(" ").filter(function(x) { return x.length > 1; }),
+      brand: dBrand,
+      category: String(dp["Category"] || "").trim(),
+      stock: dStock,
+      mrp: String(dp["MRP"] || "").trim(),
+      dealerPrice: String(dp["DealerPrice"] || "").trim(),
+      imageUrl: processPhotoField(dp["ImageURL"] || "").data || "",
+      alwaysLive: alwaysLive
+    };
+    if (!dealerExactMap[norm]) dealerExactMap[norm] = entry;
+    dealerList.push(entry);
+  }
+
+  // 2. Read Stock Inward sheet and aggregate products with Actual Found Qty > 0
+  var lastRow = stockSheet.getLastRow();
+  var lastCol = stockSheet.getLastColumn();
+  if (lastRow < 2) {
+    return { ok: true, summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, dealerTotalProducts: dealerList.length }, items: [] };
+  }
+
+  var sData = stockSheet.getRange(1, 1, lastRow, Math.min(lastCol, 23)).getValues();
+  var hRow = sData[0] || [];
+  var colMap = {};
+  for (var c = 0; c < hRow.length; c++) {
+    var hn = String(hRow[c] || "").trim().toLowerCase();
+    if (hn) colMap[hn] = c;
+  }
+  var getCol = function(names, defIdx) {
+    for (var k = 0; k < names.length; k++) {
+      var n = names[k].toLowerCase();
+      if (typeof colMap[n] !== "undefined") return colMap[n];
+    }
+    return defIdx;
+  };
+
+  var idxDate = getCol(["date"], 0);
+  var idxStaff = getCol(["staff name", "staff"], 2);
+  var idxInvNo = getCol(["invoice number", "invoice no"], 6);
+  var idxBrand = getCol(["brand name", "brand"], 8);
+  var idxModel = getCol(["model name", "model"], 9);
+  var idxCat = getCol(["category", "category "], 10);
+  var idxActQty = getCol(["actual found qty", "actual qty", "received qty"], 12);
+  var idxProdPhoto = getCol(["product photo", "stock photo", "product"], 19);
+  var idxStatus = getCol(["qc status"], 20);
+
+  var stockAgg = {};
+  var stockOrder = [];
+  for (var r = sData.length - 1; r >= 1; r--) {
+    var row = sData[r];
+    if (!row) continue;
+    var qcStatus = row.length > idxStatus ? String(row[idxStatus] || "").trim().toLowerCase() : "";
+    if (qcStatus === "rejected") continue;
+
+    var actQty = parseFloat(row[idxActQty]) || 0;
+    if (actQty <= 0) continue;
+
+    var model = String(row[idxModel] || "").trim();
+    var brand = String(row[idxBrand] || "").trim();
+    var cat = String(row[idxCat] || "").trim();
+    var displayModel = model || cat;
+    if (!displayModel) continue;
+
+    var normKey = normalizeProductName_(displayModel);
+    if (!normKey) continue;
+
+    var photoUrl = row.length > idxProdPhoto ? (processPhotoField(row[idxProdPhoto]).data || "") : "";
+    var dateStr = formatTime(row[idxDate]);
+    var invNo = String(row[idxInvNo] || "").trim();
+    var staff = String(row[idxStaff] || "").trim();
+
+    if (!stockAgg[normKey]) {
+      stockAgg[normKey] = {
+        normKey: normKey,
+        modelName: displayModel,
+        brand: brand,
+        category: cat,
+        totalQty: actQty,
+        entriesCount: 1,
+        latestDate: dateStr,
+        latestInvoice: invNo,
+        latestStaff: staff,
+        photoUrl: photoUrl,
+        latestRow: r + 1
+      };
+      stockOrder.push(normKey);
+    } else {
+      stockAgg[normKey].totalQty += actQty;
+      stockAgg[normKey].entriesCount += 1;
+      if (!stockAgg[normKey].photoUrl && photoUrl) stockAgg[normKey].photoUrl = photoUrl;
+    }
+  }
+
+  // 3. Cross-check Stock Inward vs Dealer App
+  var items = [];
+  var missingCount = 0;
+  var zeroStockCount = 0;
+  var liveCount = 0;
+
+  for (var s = 0; s < stockOrder.length; s++) {
+    var key = stockOrder[s];
+    var st = stockAgg[key];
+
+    var matched = dealerExactMap[key] || null;
+    if (!matched) {
+      // Fuzzy token fallback (at least 80% token match & min 2 tokens)
+      var stTokens = key.split(" ").filter(function(x) { return x.length > 1; });
+      if (stTokens.length >= 2) {
+        var bestScore = 0;
+        for (var dl = 0; dl < dealerList.length; dl++) {
+          var cand = dealerList[dl];
+          var hit = 0;
+          for (var tk = 0; tk < stTokens.length; tk++) {
+            if (cand.norm.indexOf(stTokens[tk]) !== -1) hit++;
+          }
+          var ratio = hit / stTokens.length;
+          if (ratio >= 0.8 && ratio > bestScore) {
+            bestScore = ratio;
+            matched = cand;
+          }
+        }
+      }
+    }
+
+    var checkStatus = "MISSING_IN_APP";
+    var statusLabel = "❌ Dealer App me nahi hai";
+    if (matched) {
+      if (matched.stock > 0 || matched.alwaysLive) {
+        checkStatus = "LIVE_IN_APP";
+        statusLabel = matched.alwaysLive && matched.stock <= 0 ? "✅ Always Live (On Order)" : "✅ Dealer App me Live";
+        liveCount++;
+      } else {
+        checkStatus = "ZERO_STOCK_IN_APP";
+        statusLabel = "⚠️ Dealer App me Stock 0 hai";
+        zeroStockCount++;
+      }
+    } else {
+      missingCount++;
+    }
+
+    items.push({
+      uid: "DealerCheck_" + st.latestRow,
+      sheetName: "Dealer_CrossCheck",
+      rowId: st.latestRow,
+      modelName: st.modelName,
+      brand: st.brand || (matched ? matched.brand : ""),
+      category: st.category || (matched ? matched.category : ""),
+      stockInwardQty: st.totalQty,
+      entriesCount: st.entriesCount,
+      latestDate: st.latestDate,
+      latestInvoice: st.latestInvoice,
+      latestStaff: st.latestStaff,
+      photoUrl: st.photoUrl || (matched ? matched.imageUrl : ""),
+      checkStatus: checkStatus,
+      statusLabel: statusLabel,
+      dealerMatchedName: matched ? matched.name : "",
+      dealerItemCode: matched ? matched.itemCode : "",
+      dealerStock: matched ? matched.stock : 0,
+      dealerMRP: matched ? matched.mrp : "",
+      dealerPrice: matched ? matched.dealerPrice : ""
+    });
+  }
+
+  // Sort: MISSING_IN_APP first, then ZERO_STOCK_IN_APP, then LIVE_IN_APP
+  var rank = { "MISSING_IN_APP": 1, "ZERO_STOCK_IN_APP": 2, "LIVE_IN_APP": 3 };
+  items.sort(function(a, b) {
+    if (rank[a.checkStatus] !== rank[b.checkStatus]) return rank[a.checkStatus] - rank[b.checkStatus];
+    return b.rowId - a.rowId;
+  });
+
+  return {
+    ok: true,
+    summary: {
+      totalStockItems: items.length,
+      missingCount: missingCount,
+      zeroStockCount: zeroStockCount,
+      liveCount: liveCount,
+      issueCount: missingCount + zeroStockCount,
+      dealerTotalProducts: dealerList.length
+    },
+    items: items
+  };
 }
