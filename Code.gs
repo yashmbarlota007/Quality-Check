@@ -3,7 +3,7 @@ var DEALER_API_URL = "https://script.google.com/macros/s/AKfycbw_HtJl9dqW4J4OnjM
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.health) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 50, timestamp: new Date().toISOString() }))
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 51, timestamp: new Date().toISOString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
