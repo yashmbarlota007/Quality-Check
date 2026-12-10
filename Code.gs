@@ -3,7 +3,7 @@ var DEALER_API_URL = "https://script.google.com/macros/s/AKfycbw_HtJl9dqW4J4OnjM
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.health) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 49, timestamp: new Date().toISOString() }))
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 50, timestamp: new Date().toISOString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -336,6 +336,7 @@ function getSheetItemsByStatus(ss, sheetName, targetMode, maxItems, dir) {
   }
 
   var isStockInward = (sheetName === "Stock Inward" || sheetName.indexOf("Stock") !== -1 || sheetName.indexOf("Inward") !== -1);
+  var dealerLookup = isStockInward ? getDealerCatalogLookup_(false) : null;
   var maxColNeeded = Math.max(config.colTime, config.colEmp, config.colTask, config.colSub || 1, config.colPhoto, config.colStatus, config.colRemark, isStockInward ? 23 : 9);
   var readCols = Math.min(Math.max(lastCol, 9), Math.max(maxColNeeded, 23));
 
@@ -508,7 +509,33 @@ function getSheetItemsByStatus(ss, sheetName, targetMode, maxItems, dir) {
 
       var remark = data[i].length >= config.colRemark ? String(data[i][config.colRemark - 1] || "") : "";
 
+      var dealerStatus = "";
+      var dealerStatusLabel = "";
+      var dealerStock = 0;
+      var dealerItemCode = "";
+      if (isStockInward && dealerLookup && dealerLookup.ok) {
+        var dMatch = findBestDealerMatch_(modelName || categoryName, brandName, categoryName, dealerLookup.exactMap, dealerLookup.list);
+        if (dMatch) {
+          dealerItemCode = dMatch.itemCode;
+          dealerStock = dMatch.stock;
+          if (dMatch.stock > 0 || dMatch.alwaysLive) {
+            dealerStatus = "LIVE_IN_APP";
+            dealerStatusLabel = dMatch.alwaysLive && dMatch.stock <= 0 ? "✅ Dealer App: Always Live" : "✅ Dealer App: Live (" + dMatch.stock + " pcs)";
+          } else {
+            dealerStatus = "ZERO_STOCK_IN_APP";
+            dealerStatusLabel = "⚠️ Dealer App me Stock 0 hai (" + dMatch.itemCode + ")";
+          }
+        } else {
+          dealerStatus = "MISSING_IN_APP";
+          dealerStatusLabel = "❌ Dealer App me nahi hai";
+        }
+      }
+
       items.push({
+        dealerStatus: dealerStatus,
+        dealerStatusLabel: dealerStatusLabel,
+        dealerStock: dealerStock,
+        dealerItemCode: dealerItemCode,
         uid: sheetName.replace(/\s+/g, "_") + "_" + (i + 1),
         sheetName: sheetName,
         categoryLabel: config.label,
@@ -774,14 +801,44 @@ function findBestDealerMatch_(stModel, stBrand, stCategory, dealerExactMap, deal
   return bestCand;
 }
 
-function getDealerCrossCheck() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var stockSheet = ss.getSheetByName("Stock Inward");
-  if (!stockSheet) {
-    return { ok: false, error: "Stock Inward sheet nahi mili.", summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, dealerTotalProducts: 0 }, items: [] };
+
+function getDealerCatalogLookup_(forceFresh) {
+  var cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) {}
+  if (!forceFresh && cache) {
+    try {
+      var cachedStr = cache.get("DEALER_SLIM_V1");
+      if (cachedStr) {
+        var slim = JSON.parse(cachedStr);
+        var exactMap = {};
+        var list = [];
+        for (var i = 0; i < slim.length; i++) {
+          var s = slim[i];
+          var norm = normalizeProductName_(s.n);
+          var entry = {
+            itemCode: s.ic,
+            name: s.n,
+            norm: norm,
+            compact: compactProductName_(s.n),
+            tokens: norm.split(" ").filter(function(x) { return x.length > 1; }),
+            brand: s.b,
+            brandNorm: normalizeProductName_(s.b),
+            brandCompact: compactProductName_(s.b),
+            category: s.c || "",
+            stock: s.s,
+            mrp: s.m || "",
+            dealerPrice: s.dp || "",
+            imageUrl: s.img ? (processPhotoField(s.img).data || "") : "",
+            alwaysLive: !!s.al
+          };
+          if (!exactMap[norm]) exactMap[norm] = entry;
+          list.push(entry);
+        }
+        return { ok: true, exactMap: exactMap, list: list };
+      }
+    } catch (cErr) {}
   }
 
-  // 1. Fetch live products from Dealer App API
   var dealerProducts = [];
   try {
     var resp = UrlFetchApp.fetch(DEALER_API_URL, {
@@ -797,12 +854,12 @@ function getDealerCrossCheck() {
       }
     }
   } catch (e) {
-    return { ok: false, error: "Dealer App API error: " + e.toString(), summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, dealerTotalProducts: 0 }, items: [] };
+    return { ok: false, error: "Dealer App API error: " + e.toString(), exactMap: {}, list: [] };
   }
 
-  // Build Dealer lookup maps
-  var dealerExactMap = {};
-  var dealerList = [];
+  var exactMap = {};
+  var list = [];
+  var slimToCache = [];
   for (var d = 0; d < dealerProducts.length; d++) {
     var dp = dealerProducts[d];
     var dName = String(dp["Product Name"] || dp["ProductName"] || "").trim();
@@ -829,15 +886,61 @@ function getDealerCrossCheck() {
       imageUrl: processPhotoField(dp["ImageURL"] || "").data || "",
       alwaysLive: alwaysLive
     };
-    if (!dealerExactMap[norm]) dealerExactMap[norm] = entry;
-    dealerList.push(entry);
+    if (!exactMap[norm]) exactMap[norm] = entry;
+    list.push(entry);
+
+    slimToCache.push({
+      ic: entry.itemCode,
+      n: entry.name,
+      b: entry.brand,
+      c: entry.category,
+      s: entry.stock,
+      m: entry.mrp,
+      dp: entry.dealerPrice,
+      al: entry.alwaysLive ? 1 : 0
+    });
   }
 
-  // 2. Read Stock Inward sheet and aggregate products with Actual Found Qty > 0
+  if (cache && slimToCache.length > 0) {
+    try {
+      var jsonStr = JSON.stringify(slimToCache);
+      if (jsonStr.length < 95000) {
+        cache.put("DEALER_SLIM_V1", jsonStr, 120);
+      }
+    } catch (putErr) {}
+  }
+
+  return { ok: true, exactMap: exactMap, list: list };
+}
+
+function parseRowTimestamp_(val) {
+  if (!val) return 0;
+  try {
+    if (val instanceof Date) return val.getTime();
+    var parsed = new Date(val);
+    if (!isNaN(parsed.getTime())) return parsed.getTime();
+  } catch (e) {}
+  return 0;
+}
+
+function getDealerCrossCheck() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var stockSheet = ss.getSheetByName("Stock Inward");
+  if (!stockSheet) {
+    return { ok: false, error: "Stock Inward sheet nahi mili.", summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, recentIssueCount: 0, dealerTotalProducts: 0 }, items: [] };
+  }
+
+  var lookup = getDealerCatalogLookup_(true);
+  if (!lookup.ok) {
+    return { ok: false, error: lookup.error, summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, recentIssueCount: 0, dealerTotalProducts: 0 }, items: [] };
+  }
+  var dealerExactMap = lookup.exactMap;
+  var dealerList = lookup.list;
+
   var lastRow = stockSheet.getLastRow();
   var lastCol = stockSheet.getLastColumn();
   if (lastRow < 2) {
-    return { ok: true, summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, dealerTotalProducts: dealerList.length }, items: [] };
+    return { ok: true, summary: { totalStockItems: 0, missingCount: 0, zeroStockCount: 0, liveCount: 0, issueCount: 0, recentIssueCount: 0, dealerTotalProducts: dealerList.length }, items: [] };
   }
 
   var sData = stockSheet.getRange(1, 1, lastRow, Math.min(lastCol, 23)).getValues();
@@ -865,6 +968,10 @@ function getDealerCrossCheck() {
   var idxProdPhoto = getCol(["product photo", "stock photo", "product"], 19);
   var idxStatus = getCol(["qc status"], 20);
 
+  var nowMs = new Date().getTime();
+  var sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+  var thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+
   var stockAgg = {};
   var stockOrder = [];
   for (var r = sData.length - 1; r >= 1; r--) {
@@ -887,6 +994,7 @@ function getDealerCrossCheck() {
 
     var photoUrl = row.length > idxProdPhoto ? (processPhotoField(row[idxProdPhoto]).data || "") : "";
     var dateStr = formatTime(row[idxDate]);
+    var tsMs = parseRowTimestamp_(row[idxDate]);
     var invNo = String(row[idxInvNo] || "").trim();
     var staff = String(row[idxStaff] || "").trim();
 
@@ -899,6 +1007,7 @@ function getDealerCrossCheck() {
         totalQty: actQty,
         entriesCount: 1,
         latestDate: dateStr,
+        latestTs: tsMs,
         latestInvoice: invNo,
         latestStaff: staff,
         photoUrl: photoUrl,
@@ -908,15 +1017,16 @@ function getDealerCrossCheck() {
     } else {
       stockAgg[normKey].totalQty += actQty;
       stockAgg[normKey].entriesCount += 1;
+      if (tsMs > stockAgg[normKey].latestTs) stockAgg[normKey].latestTs = tsMs;
       if (!stockAgg[normKey].photoUrl && photoUrl) stockAgg[normKey].photoUrl = photoUrl;
     }
   }
 
-  // 3. Cross-check Stock Inward vs Dealer App
   var items = [];
   var missingCount = 0;
   var zeroStockCount = 0;
   var liveCount = 0;
+  var recentIssueCount = 0;
 
   for (var s = 0; s < stockOrder.length; s++) {
     var key = stockOrder[s];
@@ -940,6 +1050,10 @@ function getDealerCrossCheck() {
       missingCount++;
     }
 
+    var isRecent7d = (st.latestTs > 0 && (nowMs - st.latestTs) <= sevenDaysMs);
+    var isRecent30d = (st.latestTs > 0 && (nowMs - st.latestTs) <= thirtyDaysMs);
+    if (isRecent7d && checkStatus !== "LIVE_IN_APP") recentIssueCount++;
+
     items.push({
       uid: "DealerCheck_" + st.latestRow,
       sheetName: "Dealer_CrossCheck",
@@ -950,6 +1064,9 @@ function getDealerCrossCheck() {
       stockInwardQty: st.totalQty,
       entriesCount: st.entriesCount,
       latestDate: st.latestDate,
+      latestTs: st.latestTs,
+      isRecent7d: isRecent7d,
+      isRecent30d: isRecent30d,
       latestInvoice: st.latestInvoice,
       latestStaff: st.latestStaff,
       photoUrl: st.photoUrl || (matched ? matched.imageUrl : ""),
@@ -977,6 +1094,7 @@ function getDealerCrossCheck() {
       zeroStockCount: zeroStockCount,
       liveCount: liveCount,
       issueCount: missingCount + zeroStockCount,
+      recentIssueCount: recentIssueCount,
       dealerTotalProducts: dealerList.length
     },
     items: items
