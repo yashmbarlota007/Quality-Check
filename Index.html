@@ -710,6 +710,7 @@
 
     var dealerSummary = null;
     var dealerFilterMode = 'ISSUES';
+    var dealerTimeRange = 'ALL';
     var dealerSearchText = '';
 
     function syncCurrentTab() {
@@ -722,6 +723,11 @@
 
     function setDealerFilter(mode) {
       dealerFilterMode = mode;
+      renderCurrentTab();
+    }
+
+    function setDealerTimeRange(range) {
+      dealerTimeRange = range;
       renderCurrentTab();
     }
 
@@ -892,6 +898,11 @@
         '</div>' +
         '<div class="dealer-controls-bar">' +
           '<input type="text" class="dealer-search-input" id="dealer-search-box" placeholder="🔍 Model Name ya Brand search karein..." value="' + escapeHtml(dealerSearchText) + '" oninput="onDealerSearchInput(this.value)">' +
+          '<div class="dealer-filter-chips" style="margin-bottom:8px;">' +
+            '<button class="dealer-chip ' + (dealerTimeRange === '7D' ? 'active' : '') + '" onclick="setDealerTimeRange(\'7D\')">🆕 New Inward (Last 7 Days)</button>' +
+            '<button class="dealer-chip ' + (dealerTimeRange === '30D' ? 'active' : '') + '" onclick="setDealerTimeRange(\'30D\')">📅 Last 30 Days</button>' +
+            '<button class="dealer-chip ' + (dealerTimeRange === 'ALL' ? 'active' : '') + '" onclick="setDealerTimeRange(\'ALL\')">📦 All Stock</button>' +
+          '</div>' +
           '<div class="dealer-filter-chips">' +
             '<button class="dealer-chip ' + (dealerFilterMode === 'ISSUES' ? 'active' : '') + '" onclick="setDealerFilter(\'ISSUES\')">🚨 App me Nahi Dikh Rahe (' + sum.issueCount + ')</button>' +
             '<button class="dealer-chip ' + (dealerFilterMode === 'MISSING_IN_APP' ? 'active' : '') + '" onclick="setDealerFilter(\'MISSING_IN_APP\')">❌ Missing (' + sum.missingCount + ')</button>' +
@@ -911,6 +922,8 @@
       if (!grid) return;
       var allItems = cachedData['Dealer_CrossCheck'] || [];
       var filtered = allItems.filter(function(item) {
+        if (dealerTimeRange === '7D' && !item.isRecent7d) return false;
+        if (dealerTimeRange === '30D' && !item.isRecent30d) return false;
         if (dealerFilterMode === 'ISSUES' && item.checkStatus === 'LIVE_IN_APP') return false;
         if (dealerFilterMode !== 'ISSUES' && dealerFilterMode !== 'ALL' && item.checkStatus !== dealerFilterMode) return false;
         if (dealerSearchText) {
@@ -932,7 +945,7 @@
         var pillClass = item.checkStatus === 'MISSING_IN_APP' ? 'status-missing' : (item.checkStatus === 'ZERO_STOCK_IN_APP' ? 'status-zero' : 'status-live');
 
         cardsHtml += '<div class="card" id="card-' + uid + '">' +
-          '<div class="row-badge">Row #' + item.rowId + '</div>' +
+          '<div class="row-badge">' + (item.isRecent7d ? '🆕 NEW • ' : '') + 'Row #' + item.rowId + '</div>' +
           '<div class="time-badge">🕒 ' + escapeHtml(item.latestDate) + '</div>' +
           '<div class="staff-banner"><span>🏷️ ' + escapeHtml(item.brand || 'Brand') + '</span><span>📦 ' + escapeHtml(item.category || 'Product') + '</span></div>' +
           '<div class="task-info-box">' +
@@ -968,7 +981,7 @@
                 actionNote;
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(msg).then(function() {
-          showToast("📋 Alert Copied & WhatsApp Opening!");
+          showToast("����� Alert Copied & WhatsApp Opening!");
         }).catch(function() {});
       }
       window.open("https://wa.me/?text=" + encodeURIComponent(msg), '_blank');
@@ -1013,6 +1026,11 @@
                          '<p><strong>🧾 Invoice:</strong> ' + escapeHtml(task.invoiceNo) + (task.invoiceDate ? ' (' + escapeHtml(task.invoiceDate) + ')' : '') + '</p>' +
                          (task.staffName ? '<p><strong>👤 Checker:</strong> ' + escapeHtml(task.staffName) + '</p>' : '') +
                        '</div>';
+
+          if (task.dealerStatusLabel) {
+            var dPillClass = task.dealerStatus === 'MISSING_IN_APP' ? 'status-missing' : (task.dealerStatus === 'ZERO_STOCK_IN_APP' ? 'status-zero' : 'status-live');
+            innerHtml += '<div class="dealer-status-pill ' + dPillClass + '" style="margin:6px 0;">🛒 ' + escapeHtml(task.dealerStatusLabel) + '</div>';
+          }
 
           // Quantity Comparison Pills
           var shortageNum = task.shortageQty || (task.invoiceQty - task.actualQty);
@@ -1062,7 +1080,7 @@
           
           innerHtml += '<div class="task-info-box">' +
                          '<p><strong>' + (currentSheet === 'Attendance_Logs' ? '🕒 Action:' : '📋 Task:') + '</strong> ' + escapeHtml(task.empName) + '</p>' +
-                         (task.taskType ? '<p><strong>' + (currentSheet === 'Attendance_Logs' ? '📍 Detail:' : '📌 Detail:') + '</strong> ' + escapeHtml(task.taskType) + '</p>' : '') +
+                         (task.taskType ? '<p><strong>' + (currentSheet === 'Attendance_Logs' ? '�� Detail:' : '📌 Detail:') + '</strong> ' + escapeHtml(task.taskType) + '</p>' : '') +
                        '</div>';
 
           if (isRejectedTab) {
