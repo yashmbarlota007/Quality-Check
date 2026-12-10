@@ -626,8 +626,11 @@
         </div>
       </div>
 
-      <div class="btn-container" style="margin-top: 16px;">
-        <button class="btn btn-reject" onclick="confirmReject()">📱 Reject & WhatsApp Alert</button>
+      <div class="btn-container" style="margin-top: 14px; flex-wrap: wrap;">
+        <button class="btn btn-whatsapp" style="flex:1 1 48%;" onclick="confirmReject('group')">👥 Reject & Group me Bhejein</button>
+        <button class="btn btn-reject" style="flex:1 1 48%;" onclick="confirmReject('direct')">👤 Reject & Direct Staff</button>
+      </div>
+      <div class="btn-container" style="margin-top: 8px;">
         <button class="btn" style="background:#64748b; box-shadow: 0 3px 0 #475569;" onclick="closeRejectDialog()">Cancel</button>
       </div>
     </div>
@@ -1100,7 +1103,8 @@
                          (isRejectedTab ? '✅ Re-Approve' : '✅ Approve') +
                        '</button>' +
                        (isRejectedTab ? 
-                         '<button class="btn btn-whatsapp" onclick="sendWhatsAppByUid(\'' + uid + '\')">���� WhatsApp Reminder</button>' : 
+                         '<button class="btn btn-whatsapp" onclick="sendWhatsAppByUid(\'' + uid + '\', \'group\')">👥 Group me Bhejein</button>' +
+                         '<button class="btn btn-copy" onclick="sendWhatsAppByUid(\'' + uid + '\', \'direct\')">👤 Staff</button>' : 
                          '<button class="btn btn-reject" onclick="openRejectByUid(\'' + uid + '\', false)">❌ Reject</button>'
                        ) +
                      '</div>';
@@ -1360,7 +1364,7 @@
       pendingRejectUid = null;
     }
 
-    function confirmReject() {
+    function confirmReject(sendMode) {
       if (!pendingRejectUid) return;
       var task = taskMap[pendingRejectUid];
       if (!task) return;
@@ -1407,43 +1411,46 @@
         })
         .submitQC(sName, task.rowId, "Rejected", task.remark);
       
-      // Multi-channel staff notification (WhatsApp & Clipboard Toast)
-      triggerWhatsApp(selectedPhone, selectedName, task, reason);
+      // Multi-channel staff notification (WhatsApp Group or Direct Staff + Clipboard)
+      var targetPhone = (sendMode === 'group') ? "" : selectedPhone;
+      triggerWhatsApp(targetPhone, selectedName, task, reason, sendMode);
     }
 
-    function sendWhatsAppByUid(uid) {
+    function sendWhatsAppByUid(uid, sendMode) {
       var task = taskMap[uid];
       if (!task) return;
-      triggerWhatsApp(task.staffPhone || "", task.staffName || task.empName, task, task.remark);
+      var targetPhone = (sendMode === 'group') ? "" : (task.staffPhone || "");
+      triggerWhatsApp(targetPhone, task.staffName || task.empName, task, task.remark, sendMode || 'group');
     }
 
-    function triggerWhatsApp(phone, staffName, task, reason) {
+    function triggerWhatsApp(phone, staffName, task, reason, sendMode) {
+      var sheetLabel = task.categoryLabel || task.sheetName || currentSheet;
       var qtyText = "";
-      if (task.invoiceQty !== undefined) {
+      if ((task.sheetName === 'Stock Inward' || currentSheet === 'Stock Inward') && task.invoiceQty !== undefined) {
         qtyText = "\n📊 *Invoice Qty:* " + task.invoiceQty + " Pcs | *Received Qty:* " + task.actualQty + " Pcs\n⚠️ *Shortage:* " + (task.shortageQty || 0) + " Pcs";
       }
 
-      var msg = "��️ *QC REJECT ALERT - Yash Marketing*\n\n" +
-                "Namaste *" + (staffName || "Team") + "*,\n" +
-                "Aapka *" + (currentSheet) + "* QC mein *REJECT* ho gaya hai.\n\n" +
-                "📋 *Item / Detail:* " + task.empName + "\n" +
-                "📌 *Info:* " + task.taskType + "\n" +
-                qtyText + "\n" +
+      var msg = "🚨 *QC REJECT ALERT - Yash Marketing*\n\n" +
+                "👤 *Staff:* *" + (staffName || "Team") + "*\n" +
+                "📂 *Section:* " + sheetLabel + " (Seq #" + task.rowId + ")\n" +
+                "📋 *Item / Task:* " + task.empName + "\n" +
+                (task.taskType ? "📌 *Detail:* " + task.taskType + "\n" : "") +
+                (qtyText ? qtyText + "\n" : "") +
                 "🕒 *Time:* " + task.time + "\n" +
-                "❌ *Reject Reason:* " + reason + "\n\n" +
-                "Kripya isko turant verify karein aur sahi report / photo dobara submit karein.";
+                "❌ *Reject Reason:* *" + reason + "*\n\n" +
+                "Kripya *" + (staffName || "Staff") + "* isko turant check karein aur sahi report / photo dobara submit karein.";
 
       // Copy message to clipboard as instant fallback
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(msg).then(function() {
-          showToast("���� Alert Message Copied & WhatsApp Opening!");
+          showToast(sendMode === 'group' ? "👥 Alert Copied! WhatsApp Group select karein" : "📋 Alert Copied & WhatsApp Opening!");
         }).catch(function() {});
       } else {
         showToast("📱 WhatsApp Opening...");
       }
 
       var encodedMsg = encodeURIComponent(msg);
-      var waUrl = phone ? ("https://wa.me/" + phone + "?text=" + encodedMsg) : ("https://wa.me/?text=" + encodedMsg);
+      var waUrl = (sendMode !== 'group' && phone) ? ("https://wa.me/" + phone + "?text=" + encodedMsg) : ("https://wa.me/?text=" + encodedMsg);
       window.open(waUrl, '_blank');
     }
   </script>
