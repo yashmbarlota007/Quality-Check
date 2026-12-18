@@ -3,7 +3,7 @@ var DEALER_API_URL = "https://script.google.com/macros/s/AKfycbw_HtJl9dqW4J4OnjM
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.health) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 51, timestamp: new Date().toISOString() }))
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, version: 52, timestamp: new Date().toISOString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -1099,4 +1099,290 @@ function getDealerCrossCheck() {
     },
     items: items
   };
+}
+
+
+function ensureLifecycleSheet_(ss) {
+  var lcSheet = ss.getSheetByName("Stock_Lifecycle");
+  if (!lcSheet) {
+    lcSheet = ss.insertSheet("Stock_Lifecycle");
+    lcSheet.appendRow([
+      "Row ID", "Invoice No", "Brand", "Model Name", "Inward Qty", "Inward Time",
+      "Purchase Time", "Purchase By", "Billing Time", "Billing By",
+      "App Live Time", "App Live By", "Putaway Time", "Putaway By", "Rack / Note", "Last Updated"
+    ]);
+    lcSheet.getRange(1, 1, 1, 16).setFontWeight("bold").setBackground("#dbeafe");
+    lcSheet.setFrozenRows(1);
+  }
+  return lcSheet;
+}
+
+function getStockLifecycleTracker() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var stockSheet = ss.getSheetByName("Stock Inward");
+  if (!stockSheet) {
+    return {
+      ok: false,
+      error: "Stock Inward sheet nahi mili.",
+      summary: { totalTracked: 0, pendingCount: 0, pendingPurchase: 0, pendingBilling: 0, pendingAppLive: 0, pendingPutaway: 0, delayedCount: 0, completedCount: 0 },
+      items: []
+    };
+  }
+
+  var lcSheet = ensureLifecycleSheet_(ss);
+  var lcData = lcSheet.getLastRow() > 1 ? lcSheet.getRange(1, 1, lcSheet.getLastRow(), 16).getValues() : [];
+  var lcMap = {};
+  for (var i = 1; i < lcData.length; i++) {
+    var rid = parseInt(lcData[i][0], 10);
+    if (!isNaN(rid)) {
+      lcMap[rid] = { lcRow: i + 1, vals: lcData[i] };
+    }
+  }
+
+  var dealerLookup = getDealerCatalogLookup_(false);
+  var lastRow = stockSheet.getLastRow();
+  var lastCol = stockSheet.getLastColumn();
+  if (lastRow < 2) {
+    return {
+      ok: true,
+      summary: { totalTracked: 0, pendingCount: 0, pendingPurchase: 0, pendingBilling: 0, pendingAppLive: 0, pendingPutaway: 0, delayedCount: 0, completedCount: 0 },
+      items: []
+    };
+  }
+
+  var sData = stockSheet.getRange(1, 1, lastRow, Math.min(lastCol, 23)).getValues();
+  var hRow = sData[0] || [];
+  var colMap = {};
+  for (var c = 0; c < hRow.length; c++) {
+    var hn = String(hRow[c] || "").trim().toLowerCase();
+    if (hn) colMap[hn] = c;
+  }
+  var getCol = function(names, defIdx) {
+    for (var k = 0; k < names.length; k++) {
+      var n = names[k].toLowerCase();
+      if (typeof colMap[n] !== "undefined") return colMap[n];
+    }
+    return defIdx;
+  };
+
+  var idxDate = getCol(["date"], 0);
+  var idxStaff = getCol(["staff name", "staff"], 2);
+  var idxInvNo = getCol(["invoice number", "invoice no"], 6);
+  var idxBrand = getCol(["brand name", "brand"], 8);
+  var idxModel = getCol(["model name", "model"], 9);
+  var idxCat = getCol(["category", "category "], 10);
+  var idxActQty = getCol(["actual found qty", "actual qty", "received qty"], 12);
+  var idxProdPhoto = getCol(["product photo", "stock photo", "product"], 19);
+  var idxStatus = getCol(["qc status"], 20);
+
+  var nowMs = new Date().getTime();
+  var nowStr = Utilities.formatDate(new Date(), "Asia/Kolkata", "dd-MMM-yyyy hh:mm a");
+  var dayMs = 24 * 60 * 60 * 1000;
+
+  var items = [];
+  var pendingPurchase = 0;
+  var pendingBilling = 0;
+  var pendingAppLive = 0;
+  var pendingPutaway = 0;
+  var pendingCount = 0;
+  var delayedCount = 0;
+  var completedCount = 0;
+  var maxTrackItems = 80;
+
+  for (var r = sData.length - 1; r >= 1; r--) {
+    var row = sData[r];
+    if (!row) continue;
+    var qcStatus = row.length > idxStatus ? String(row[idxStatus] || "").trim().toLowerCase() : "";
+    if (qcStatus === "rejected") continue;
+
+    var actQty = parseFloat(row[idxActQty]) || 0;
+    if (actQty <= 0) continue;
+
+    var rowId = r + 1;
+    var model = String(row[idxModel] || "").trim();
+    var brand = String(row[idxBrand] || "").trim();
+    var cat = String(row[idxCat] || "").trim();
+    var displayModel = model || cat;
+    if (!displayModel) continue;
+
+    var invNo = String(row[idxInvNo] || "").trim();
+    var inwardStaff = String(row[idxStaff] || "").trim();
+    var inwardTime = formatTime(row[idxDate]);
+    var inwardTs = parseRowTimestamp_(row[idxDate]);
+    var photoUrl = row.length > idxProdPhoto ? (processPhotoField(row[idxProdPhoto]).data || "") : "";
+
+    // Check Dealer App live status
+    var dealerStatus = "MISSING_IN_APP";
+    var dealerStatusLabel = "❌ App me nahi hai";
+    var dealerStock = 0;
+    var dealerItemCode = "";
+    if (dealerLookup && dealerLookup.ok) {
+      var dMatch = findBestDealerMatch_(displayModel, brand, cat, dealerLookup.exactMap, dealerLookup.list);
+      if (dMatch) {
+        dealerItemCode = dMatch.itemCode;
+        dealerStock = dMatch.stock;
+        if (!photoUrl && dMatch.imageUrl) photoUrl = dMatch.imageUrl;
+        if (dMatch.stock > 0 || dMatch.alwaysLive) {
+          dealerStatus = "LIVE_IN_APP";
+          dealerStatusLabel = dMatch.alwaysLive && dMatch.stock <= 0 ? "✅ Always Live" : "✅ App me Live (" + dMatch.stock + " pcs)";
+        } else {
+          dealerStatus = "ZERO_STOCK_IN_APP";
+          dealerStatusLabel = "⚠️ App me Stock 0 (" + dMatch.itemCode + ")";
+        }
+      }
+    }
+
+    var lcRec = lcMap[rowId];
+    var vals = lcRec ? lcRec.vals : [];
+    var purchaseTime = vals[6] ? formatTime(vals[6]) : "";
+    var purchaseBy = String(vals[7] || "").trim();
+    var billingTime = vals[8] ? formatTime(vals[8]) : "";
+    var billingBy = String(vals[9] || "").trim();
+    var appLiveTime = vals[10] ? formatTime(vals[10]) : "";
+    var appLiveBy = String(vals[11] || "").trim();
+    var putawayTime = vals[12] ? formatTime(vals[12]) : "";
+    var putawayBy = String(vals[13] || "").trim();
+    var rackNote = String(vals[14] || "").trim();
+
+    // Auto-record App Live timestamp the first time it's detected as Live in Dealer App
+    if (dealerStatus === "LIVE_IN_APP" && !appLiveTime) {
+      appLiveTime = nowStr;
+      appLiveBy = "Auto (Dealer App)";
+      try {
+        if (lcRec) {
+          lcSheet.getRange(lcRec.lcRow, 11, 1, 2).setValues([[nowStr, appLiveBy]]);
+          lcSheet.getRange(lcRec.lcRow, 16).setValue(nowStr);
+        } else {
+          lcSheet.appendRow([
+            rowId, invNo, brand, displayModel, actQty, inwardTime,
+            "", "", "", "", nowStr, appLiveBy, "", "", "", nowStr
+          ]);
+          lcMap[rowId] = { lcRow: lcSheet.getLastRow(), vals: [rowId, invNo, brand, displayModel, actQty, inwardTime, "", "", "", "", nowStr, appLiveBy, "", "", "", nowStr] };
+        }
+      } catch (autoErr) {}
+    }
+
+    var isPurchaseDone = !!purchaseTime;
+    var isBillingDone = !!billingTime;
+    var isAppDone = !!appLiveTime || (dealerStatus === "LIVE_IN_APP");
+    var isPutawayDone = !!putawayTime;
+    var allDone = isPurchaseDone && isBillingDone && isAppDone && isPutawayDone;
+    var hoursSinceInward = inwardTs > 0 ? Math.floor((nowMs - inwardTs) / (60 * 60 * 1000)) : 0;
+    var isDelayed = (!allDone && inwardTs > 0 && (nowMs - inwardTs) > dayMs);
+
+    if (!isPurchaseDone) pendingPurchase++;
+    if (!isBillingDone) pendingBilling++;
+    if (!isAppDone) pendingAppLive++;
+    if (!isPutawayDone) pendingPutaway++;
+    if (allDone) completedCount++;
+    else pendingCount++;
+    if (isDelayed) delayedCount++;
+
+    items.push({
+      uid: "Lifecycle_" + rowId,
+      sheetName: "Stock_Tracker",
+      rowId: rowId,
+      invoiceNo: invNo,
+      brand: brand,
+      category: cat,
+      modelName: displayModel,
+      inwardQty: actQty,
+      inwardStaff: inwardStaff,
+      inwardTime: inwardTime,
+      hoursSinceInward: hoursSinceInward,
+      isDelayed: isDelayed,
+      photoUrl: photoUrl,
+      dealerStatus: dealerStatus,
+      dealerStatusLabel: dealerStatusLabel,
+      dealerStock: dealerStock,
+      dealerItemCode: dealerItemCode,
+      purchaseTime: purchaseTime,
+      purchaseBy: purchaseBy,
+      billingTime: billingTime,
+      billingBy: billingBy,
+      appLiveTime: appLiveTime,
+      appLiveBy: appLiveBy,
+      putawayTime: putawayTime,
+      putawayBy: putawayBy,
+      rackNote: rackNote,
+      isPurchaseDone: isPurchaseDone,
+      isBillingDone: isBillingDone,
+      isAppDone: isAppDone,
+      isPutawayDone: isPutawayDone,
+      allDone: allDone
+    });
+
+    if (items.length >= maxTrackItems) break;
+  }
+
+  return {
+    ok: true,
+    summary: {
+      totalTracked: items.length,
+      pendingCount: pendingCount,
+      pendingPurchase: pendingPurchase,
+      pendingBilling: pendingBilling,
+      pendingAppLive: pendingAppLive,
+      pendingPutaway: pendingPutaway,
+      delayedCount: delayedCount,
+      completedCount: completedCount
+    },
+    items: items
+  };
+}
+
+function updateStockLifecycleStage(rowId, stage, staffName, extraNote) {
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(10000); } catch (e) { throw new Error("Server busy, 2 second baad try karein."); }
+
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var lcSheet = ensureLifecycleSheet_(ss);
+    var stockSheet = ss.getSheetByName("Stock Inward");
+    var nowStr = Utilities.formatDate(new Date(), "Asia/Kolkata", "dd-MMM-yyyy hh:mm a");
+    var actor = String(staffName || "Staff").trim() || "Staff";
+    var note = String(extraNote || "").trim();
+
+    var ridNum = parseInt(rowId, 10);
+    var lcData = lcSheet.getLastRow() > 1 ? lcSheet.getRange(1, 1, lcSheet.getLastRow(), 1).getValues() : [];
+    var targetRow = -1;
+    for (var i = 1; i < lcData.length; i++) {
+      if (parseInt(lcData[i][0], 10) === ridNum) {
+        targetRow = i + 1;
+        break;
+      }
+    }
+
+    if (targetRow === -1) {
+      var invNo = "", brand = "", model = "", qty = 0, inTime = "";
+      if (stockSheet && ridNum >= 2 && ridNum <= stockSheet.getLastRow()) {
+        var sRow = stockSheet.getRange(ridNum, 1, 1, Math.min(stockSheet.getLastColumn(), 15)).getValues()[0];
+        inTime = formatTime(sRow[0]);
+        invNo = String(sRow[6] || "").trim();
+        brand = String(sRow[8] || "").trim();
+        model = String(sRow[9] || sRow[10] || "").trim();
+        qty = parseFloat(sRow[12]) || 0;
+      }
+      lcSheet.appendRow([ridNum, invNo, brand, model, qty, inTime, "", "", "", "", "", "", "", "", "", nowStr]);
+      targetRow = lcSheet.getLastRow();
+    }
+
+    if (stage === "purchase") {
+      lcSheet.getRange(targetRow, 7, 1, 2).setValues([[nowStr, actor]]);
+    } else if (stage === "billing") {
+      lcSheet.getRange(targetRow, 9, 1, 2).setValues([[nowStr, actor]]);
+    } else if (stage === "app") {
+      lcSheet.getRange(targetRow, 11, 1, 2).setValues([[nowStr, actor]]);
+    } else if (stage === "putaway") {
+      lcSheet.getRange(targetRow, 13, 1, 3).setValues([[nowStr, actor, note]]);
+    } else {
+      throw new Error("Invalid stage: " + stage);
+    }
+
+    lcSheet.getRange(targetRow, 16).setValue(nowStr);
+    SpreadsheetApp.flush();
+    return { ok: true, rowId: ridNum, stage: stage, timestamp: nowStr, by: actor, note: note };
+  } finally {
+    try { lock.releaseLock(); } catch (e2) {}
+  }
 }
