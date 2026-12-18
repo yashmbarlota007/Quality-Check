@@ -393,6 +393,82 @@
     .status-zero { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
     .status-live { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
 
+    /* STOCK LIFECYCLE TRACKER */
+    .lc-timeline {
+      margin: 8px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      text-align: left;
+    }
+    .lc-step {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 9px;
+      border-radius: 9px;
+      font-size: 12px;
+      border: 1px solid #e2e8f0;
+      background: #f8fafc;
+    }
+    .lc-step.done {
+      background: #f0fdf4;
+      border-color: #86efac;
+      color: #166534;
+    }
+    .lc-step.pending {
+      background: #fffbeb;
+      border-color: #fde68a;
+      color: #92400e;
+    }
+    .lc-step-info { flex: 1; line-height: 1.3; }
+    .lc-step-title { font-weight: 800; display: block; }
+    .lc-step-meta { font-size: 11px; opacity: 0.9; }
+    .lc-btn {
+      background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%);
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: 0 2px 0 #1e40af;
+    }
+    .lc-btn:active { transform: translateY(1px); box-shadow: none; }
+    .lc-delay-badge {
+      display: inline-block;
+      background: #fee2e2;
+      color: #b91c1c;
+      border: 1px solid #fca5a5;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 3px 8px;
+      border-radius: 999px;
+      margin-bottom: 6px;
+    }
+    .lc-operator-bar {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #334155;
+    }
+    .lc-operator-select {
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      font-size: 12.5px;
+      font-weight: 700;
+      background: #f8fafc;
+    }
+
     /* FULL SCREEN IMAGE MODAL */
     .modal-overlay { 
       display: none; 
@@ -576,6 +652,9 @@
       <button class="tab-btn" onclick="selectTab('Dealer_CrossCheck', this)">
         🛒 Dealer App <span class="count-badge" id="badge-Dealer_CrossCheck">-</span>
       </button>
+      <button class="tab-btn" onclick="selectTab('Stock_Tracker', this)">
+        📍 Stock Tracker <span class="count-badge" id="badge-Stock_Tracker">-</span>
+      </button>
     </div>
 
     <button class="btn-refresh" onclick="syncCurrentTab()">🔄 Sync Current Tab</button>
@@ -686,9 +765,11 @@
           if (meta && meta.staffList) {
             staffList = meta.staffList;
             populateStaffDropdown();
+            populateTrackerStaffDropdown();
           }
         }).getInitialMeta();
         loadDealerCrossCheck(false);
+        loadStockTracker(false);
       });
 
       // Cross-device real-time sync: refresh every 12 seconds when tab is visible
@@ -716,12 +797,122 @@
     var dealerTimeRange = 'ALL';
     var dealerSearchText = '';
 
+    var trackerSummary = null;
+    var trackerFilterMode = 'PENDING';
+    var trackerSearchText = '';
+    var trackerOperatorName = (typeof localStorage !== 'undefined' && localStorage.getItem('qc_tracker_operator')) || '';
+
     function syncCurrentTab() {
       if (currentSheet === 'Dealer_CrossCheck') {
         loadDealerCrossCheck(true);
+      } else if (currentSheet === 'Stock_Tracker') {
+        loadStockTracker(true);
       } else {
         loadSingleSheet(currentSheet, true);
       }
+    }
+
+    function populateTrackerStaffDropdown() {
+      var sel = document.getElementById('tracker-operator-select');
+      if (!sel) return;
+      var html = '<option value="">-- Apna Naam Select Karein --</option>';
+      for (var i = 0; i < staffList.length; i++) {
+        var n = staffList[i].name;
+        var selected = (trackerOperatorName === n) ? ' selected' : '';
+        html += '<option value="' + escapeHtml(n) + '"' + selected + '>' + escapeHtml(n) + '</option>';
+      }
+      if (trackerOperatorName && staffList.every(function(s) { return s.name !== trackerOperatorName; })) {
+        html += '<option value="' + escapeHtml(trackerOperatorName) + '" selected>' + escapeHtml(trackerOperatorName) + '</option>';
+      }
+      html += '<option value="Madam / QC">Madam / QC</option>';
+      html += '<option value="Accountant / Billing">Accountant / Billing</option>';
+      sel.innerHTML = html;
+      if (trackerOperatorName) sel.value = trackerOperatorName;
+    }
+
+    function onTrackerOperatorChange(val) {
+      trackerOperatorName = String(val || '').trim();
+      try { localStorage.setItem('qc_tracker_operator', trackerOperatorName); } catch (e) {}
+    }
+
+    function setTrackerFilter(mode) {
+      trackerFilterMode = mode;
+      renderCurrentTab();
+    }
+
+    function onTrackerSearchInput(val) {
+      trackerSearchText = String(val || '').trim().toLowerCase();
+      renderTrackerCardsOnly();
+    }
+
+    function loadStockTracker(isCurrent) {
+      if (isCurrent) {
+        document.getElementById('loading').style.display = 'block';
+        document.getElementById('loading').innerHTML = "📍 Stock Lifecycle Tracker load ho raha hai...";
+        document.getElementById('qc-container').innerHTML = "";
+      }
+      google.script.run
+        .withSuccessHandler(function(res) {
+          if (!res || !res.ok) {
+            if (isCurrent) showError(res ? res.error : "Tracker load failed");
+            return;
+          }
+          trackerSummary = res.summary || {};
+          var items = res.items || [];
+          cachedData['Stock_Tracker'] = items;
+          for (var j = 0; j < items.length; j++) {
+            taskMap[items[j].uid] = items[j];
+          }
+          var badge = document.getElementById('badge-Stock_Tracker');
+          if (badge) badge.innerText = trackerSummary.pendingCount || 0;
+          if (currentSheet === 'Stock_Tracker') {
+            renderCurrentTab();
+          }
+        })
+        .withFailureHandler(function(err) {
+          if (isCurrent) showError(err);
+        })
+        .getStockLifecycleTracker();
+    }
+
+    function markLifecycleStage(uid, stage) {
+      var item = taskMap[uid];
+      if (!item) return;
+
+      var actor = trackerOperatorName;
+      if (!actor) {
+        var sel = document.getElementById('tracker-operator-select');
+        if (sel && sel.value) actor = sel.value;
+      }
+      if (!actor) actor = "Staff";
+
+      var extraNote = "";
+      if (stage === 'putaway') {
+        extraNote = window.prompt("Optional: Rack / Shelf / Jagah ka naam likhein (ya OK dabayein):", item.rackNote || "");
+        if (extraNote === null) return;
+      }
+
+      showToast("⏳ Saving " + stage + "...");
+      localActionInFlight++;
+      google.script.run
+        .withSuccessHandler(function(res) {
+          localActionInFlight = Math.max(0, localActionInFlight - 1);
+          if (res && res.ok) {
+            if (stage === 'purchase') { item.purchaseTime = res.timestamp; item.purchaseBy = res.by; item.isPurchaseDone = true; }
+            if (stage === 'billing') { item.billingTime = res.timestamp; item.billingBy = res.by; item.isBillingDone = true; }
+            if (stage === 'app') { item.appLiveTime = res.timestamp; item.appLiveBy = res.by; item.isAppDone = true; }
+            if (stage === 'putaway') { item.putawayTime = res.timestamp; item.putawayBy = res.by; item.rackNote = res.note; item.isPutawayDone = true; }
+            item.allDone = item.isPurchaseDone && item.isBillingDone && item.isAppDone && item.isPutawayDone;
+            showToast("✅ " + stage.toUpperCase() + " Saved: " + res.timestamp);
+            loadStockTracker(false);
+            renderTrackerCardsOnly();
+          }
+        })
+        .withFailureHandler(function(err) {
+          localActionInFlight = Math.max(0, localActionInFlight - 1);
+          showToast("❌ Save fail: " + (err && err.message ? err.message : "Error"));
+        })
+        .updateStockLifecycleStage(item.rowId, stage, actor, extraNote);
     }
 
     function setDealerFilter(mode) {
@@ -772,6 +963,10 @@
     function silentBackgroundSync(sheetName) {
       if (sheetName === 'Dealer_CrossCheck') {
         loadDealerCrossCheck(false);
+        return;
+      }
+      if (sheetName === 'Stock_Tracker') {
+        loadStockTracker(false);
         return;
       }
       if (isSyncingBg) return;
@@ -868,6 +1063,15 @@
           loadDealerCrossCheck(false);
         } else {
           loadDealerCrossCheck(true);
+        }
+        return;
+      }
+      if (sheetName === 'Stock_Tracker') {
+        if (cachedData['Stock_Tracker']) {
+          renderCurrentTab();
+          loadStockTracker(false);
+        } else {
+          loadStockTracker(true);
         }
         return;
       }
@@ -990,9 +1194,114 @@
       window.open("https://wa.me/?text=" + encodeURIComponent(msg), '_blank');
     }
 
+    function renderStockTrackerTab() {
+      document.getElementById('loading').style.display = 'none';
+      var container = document.getElementById('qc-container');
+      var sum = trackerSummary || { totalTracked: 0, pendingCount: 0, pendingPurchase: 0, pendingBilling: 0, pendingAppLive: 0, pendingPutaway: 0, delayedCount: 0, completedCount: 0 };
+
+      var html = '<div style="width:100%; grid-column: 1 / -1;">' +
+        '<div class="dealer-summary-bar">' +
+          '<div class="dealer-stat-card" style="border-color:#fcd34d; background:#fffbeb;"><span class="dealer-stat-num" style="color:#b45309;">' + sum.pendingPurchase + '</span><span class="dealer-stat-lbl">🧾 Purchase Pending</span></div>' +
+          '<div class="dealer-stat-card" style="border-color:#93c5fd; background:#eff6ff;"><span class="dealer-stat-num" style="color:#1d4ed8;">' + sum.pendingBilling + '</span><span class="dealer-stat-lbl">📄 Billing Pending</span></div>' +
+          '<div class="dealer-stat-card" style="border-color:#fca5a5; background:#fef2f2;"><span class="dealer-stat-num" style="color:#dc2626;">' + sum.pendingAppLive + '</span><span class="dealer-stat-lbl">🛒 App Live Pending</span></div>' +
+          '<div class="dealer-stat-card" style="border-color:#d8b4fe; background:#faf5ff;"><span class="dealer-stat-num" style="color:#7e22ce;">' + sum.pendingPutaway + '</span><span class="dealer-stat-lbl">📍 Jagah Pending</span></div>' +
+        '</div>' +
+        '<div class="dealer-controls-bar">' +
+          '<div class="lc-operator-bar">' +
+            '<span>👤 Update Karne Wala:</span>' +
+            '<select id="tracker-operator-select" class="lc-operator-select" onchange="onTrackerOperatorChange(this.value)"></select>' +
+          '</div>' +
+          '<input type="text" class="dealer-search-input" placeholder="🔍 Model, Brand ya Invoice # search karein..." value="' + escapeHtml(trackerSearchText) + '" oninput="onTrackerSearchInput(this.value)">' +
+          '<div class="dealer-filter-chips">' +
+            '<button class="dealer-chip ' + (trackerFilterMode === 'PENDING' ? 'active' : '') + '" onclick="setTrackerFilter(\'PENDING\')">⏳ Pending (' + sum.pendingCount + ')</button>' +
+            '<button class="dealer-chip ' + (trackerFilterMode === 'DELAYED' ? 'active' : '') + '" onclick="setTrackerFilter(\'DELAYED\')">🚨 24h+ Delay (' + sum.delayedCount + ')</button>' +
+            '<button class="dealer-chip ' + (trackerFilterMode === 'NEED_PURCHASE' ? 'active' : '') + '" onclick="setTrackerFilter(\'NEED_PURCHASE\')">🧾 Need Purchase (' + sum.pendingPurchase + ')</button>' +
+            '<button class="dealer-chip ' + (trackerFilterMode === 'NEED_BILLING' ? 'active' : '') + '" onclick="setTrackerFilter(\'NEED_BILLING\')">📄 Need Billing (' + sum.pendingBilling + ')</button>' +
+            '<button class="dealer-chip ' + (trackerFilterMode === 'NEED_APP' ? 'active' : '') + '" onclick="setTrackerFilter(\'NEED_APP\')">🛒 Need App (' + sum.pendingAppLive + ')</button>' +
+            '<button class="dealer-chip ' + (trackerFilterMode === 'NEED_PUTAWAY' ? 'active' : '') + '" onclick="setTrackerFilter(\'NEED_PUTAWAY\')">📍 Need Jagah (' + sum.pendingPutaway + ')</button>' +
+            '<button class="dealer-chip ' + (trackerFilterMode === 'DONE' ? 'active' : '') + '" onclick="setTrackerFilter(\'DONE\')">✅ Completed (' + sum.completedCount + ')</button>' +
+            '<button class="dealer-chip ' + (trackerFilterMode === 'ALL' ? 'active' : '') + '" onclick="setTrackerFilter(\'ALL\')">All (' + sum.totalTracked + ')</button>' +
+          '</div>' +
+        '</div>' +
+      '</div><div id="tracker-cards-grid" style="display:contents;"></div>';
+
+      container.innerHTML = html;
+      populateTrackerStaffDropdown();
+      renderTrackerCardsOnly();
+    }
+
+    function renderTrackerCardsOnly() {
+      var grid = document.getElementById('tracker-cards-grid');
+      if (!grid) return;
+      var allItems = cachedData['Stock_Tracker'] || [];
+      var filtered = allItems.filter(function(item) {
+        if (trackerFilterMode === 'PENDING' && item.allDone) return false;
+        if (trackerFilterMode === 'DELAYED' && !item.isDelayed) return false;
+        if (trackerFilterMode === 'NEED_PURCHASE' && item.isPurchaseDone) return false;
+        if (trackerFilterMode === 'NEED_BILLING' && item.isBillingDone) return false;
+        if (trackerFilterMode === 'NEED_APP' && item.isAppDone) return false;
+        if (trackerFilterMode === 'NEED_PUTAWAY' && item.isPutawayDone) return false;
+        if (trackerFilterMode === 'DONE' && !item.allDone) return false;
+        if (trackerSearchText) {
+          var hay = (item.modelName + ' ' + item.brand + ' ' + item.invoiceNo + ' ' + item.inwardStaff).toLowerCase();
+          if (hay.indexOf(trackerSearchText) === -1) return false;
+        }
+        return true;
+      });
+
+      if (filtered.length === 0) {
+        grid.innerHTML = "<div style='grid-column:1/-1; text-align:center; padding:30px; color:#475569;'><h3>🎉 Sab Clear Hai!</h3><p>Is filter mein koi pending item nahi hai.</p></div>";
+        return;
+      }
+
+      var cardsHtml = '';
+      for (var i = 0; i < filtered.length; i++) {
+        var it = filtered[i];
+        var uid = it.uid;
+
+        cardsHtml += '<div class="card" id="card-' + uid + '">' +
+          '<div class="row-badge">Row #' + it.rowId + '</div>' +
+          '<div class="time-badge">🕒 ' + escapeHtml(it.inwardTime) + '</div>' +
+          '<div class="staff-banner"><span>🏷️ ' + escapeHtml(it.brand || 'Brand') + '</span><span>📥 ' + it.inwardQty + ' Pcs</span></div>' +
+          (it.isDelayed ? '<div class="lc-delay-badge">🚨 ' + it.hoursSinceInward + 'h+ Pending</div>' : '') +
+          '<div class="task-info-box">' +
+            '<p><strong>📦 Model:</strong> <span style="font-weight:700; color:#0f172a;">' + escapeHtml(it.modelName) + '</span></p>' +
+            '<p><strong>🧾 Invoice:</strong> ' + escapeHtml(it.invoiceNo || '-') + (it.inwardStaff ? ' • 👤 ' + escapeHtml(it.inwardStaff) : '') + '</p>' +
+          '</div>' +
+          '<div class="lc-timeline">' +
+            '<div class="lc-step done">' +
+              '<div class="lc-step-info"><span class="lc-step-title">1. 📥 Stock Inward</span><span class="lc-step-meta">✅ ' + escapeHtml(it.inwardTime) + (it.inwardStaff ? ' (' + escapeHtml(it.inwardStaff) + ')' : '') + '</span></div>' +
+            '</div>' +
+            '<div class="lc-step ' + (it.isPurchaseDone ? 'done' : 'pending') + '">' +
+              '<div class="lc-step-info"><span class="lc-step-title">2. 🧾 Purchase Entry</span><span class="lc-step-meta">' + (it.isPurchaseDone ? '✅ ' + escapeHtml(it.purchaseTime) + ' (' + escapeHtml(it.purchaseBy) + ')' : '⏳ Pending') + '</span></div>' +
+              (!it.isPurchaseDone ? '<button class="lc-btn" onclick="markLifecycleStage(\'' + uid + '\', \'purchase\')">🧾 Purchase Done</button>' : '') +
+            '</div>' +
+            '<div class="lc-step ' + (it.isBillingDone ? 'done' : 'pending') + '">' +
+              '<div class="lc-step-info"><span class="lc-step-title">3. 📄 Billing</span><span class="lc-step-meta">' + (it.isBillingDone ? '✅ ' + escapeHtml(it.billingTime) + ' (' + escapeHtml(it.billingBy) + ')' : '⏳ Pending') + '</span></div>' +
+              (!it.isBillingDone ? '<button class="lc-btn" onclick="markLifecycleStage(\'' + uid + '\', \'billing\')">📄 Bill Done</button>' : '') +
+            '</div>' +
+            '<div class="lc-step ' + (it.isAppDone ? 'done' : 'pending') + '">' +
+              '<div class="lc-step-info"><span class="lc-step-title">4. 🛒 Dealer App Visibility</span><span class="lc-step-meta">' + escapeHtml(it.dealerStatusLabel) + (it.appLiveTime ? ' • ' + escapeHtml(it.appLiveTime) : '') + '</span></div>' +
+              (!it.isAppDone ? '<button class="lc-btn" onclick="markLifecycleStage(\'' + uid + '\', \'app\')">🛒 App Entry Done</button>' : '') +
+            '</div>' +
+            '<div class="lc-step ' + (it.isPutawayDone ? 'done' : 'pending') + '">' +
+              '<div class="lc-step-info"><span class="lc-step-title">5. 📍 Stock Jagah Pe Gaya</span><span class="lc-step-meta">' + (it.isPutawayDone ? '✅ ' + escapeHtml(it.putawayTime) + ' (' + escapeHtml(it.putawayBy) + ')' + (it.rackNote ? ' • Rack: ' + escapeHtml(it.rackNote) : '') : '⏳ Pending') + '</span></div>' +
+              (!it.isPutawayDone ? '<button class="lc-btn" onclick="markLifecycleStage(\'' + uid + '\', \'putaway\')">📍 Jagah Pe Rakha</button>' : '') +
+            '</div>' +
+          '</div>' +
+          (it.photoUrl ? '<span class="tap-hint" onclick="openModalPhoto(\'' + uid + '\', \'' + escapeHtml(it.photoUrl) + '\', \'Stock Tracker Photo\')">🔍 Photo dekhne ke liye tap karein</span>' : '') +
+        '</div>';
+      }
+      grid.innerHTML = cardsHtml;
+    }
+
     function renderCurrentTab() {
       if (currentSheet === 'Dealer_CrossCheck') {
         renderDealerTab();
+        return;
+      }
+      if (currentSheet === 'Stock_Tracker') {
+        renderStockTrackerTab();
         return;
       }
       document.getElementById('loading').style.display = 'none';
@@ -1280,7 +1589,7 @@
       document.getElementById('modal-details').innerHTML = detailsHtml;
       var modalActions = document.querySelector('.modal-actions');
       if (modalActions) {
-        modalActions.style.display = (task.sheetName === 'Dealer_CrossCheck') ? 'none' : 'flex';
+        modalActions.style.display = (task.sheetName === 'Dealer_CrossCheck' || task.sheetName === 'Stock_Tracker') ? 'none' : 'flex';
       }
       document.getElementById('photo-modal').style.display = 'flex';
     }
